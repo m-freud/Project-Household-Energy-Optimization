@@ -1,4 +1,5 @@
 import sqlite3
+import math
 from typing import Any
 
 from src.simulation.household import Household
@@ -201,6 +202,7 @@ def load_forecasts_payload_to_sqlite(
     forecasts_conn: sqlite3.Connection,
     payload: dict[str, Any],
 ) -> None:
+    _ensure_forecasts_table(forecasts_conn)
     forecasts = payload.get("forecast_log", {})
     histories = payload.get("history", {})
 
@@ -239,6 +241,8 @@ def load_forecasts_payload_to_sqlite(
             rows.append((
                 payload["run_id"],
                 payload["household_id"],
+                payload.get("policy"),
+                payload.get("scenario"),
                 target,
                 payload.get("predictor"),
                 int(timestep),
@@ -251,13 +255,207 @@ def load_forecasts_payload_to_sqlite(
         forecasts_conn.executemany(
             """
             INSERT INTO forecasts (
-                run_id, household_id, target, predictor,
+                run_id, household_id, policy, scenario, target, predictor,
                 timestep, horizon, prediction, actual
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
         forecasts_conn.commit()
+
+
+def _ensure_forecasts_table(forecasts_conn: sqlite3.Connection) -> None:
+    forecasts_conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS forecasts (
+            run_id TEXT,
+            household_id INTEGER,
+            policy TEXT,
+            scenario TEXT,
+            target TEXT,
+            predictor TEXT,
+            timestep INTEGER,
+            horizon INTEGER,
+            prediction REAL,
+            actual REAL
+        )
+        """
+    )
+    columns = _table_columns(forecasts_conn, "forecasts")
+    for column in ("policy", "scenario"):
+        if column not in columns:
+            forecasts_conn.execute(f"ALTER TABLE forecasts ADD COLUMN {column} TEXT")
+
+
+def _ensure_metric_table(
+    forecasts_conn: sqlite3.Connection,
+    table_name: str,
+    create_sql: str,
+    required_columns: tuple[str, ...],
+    primary_key_columns: tuple[str, ...],
+    preserved_columns: tuple[str, ...],
+) -> None:
+    table_exists = forecasts_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    if table_exists is None:
+        forecasts_conn.execute(create_sql)
+        return
+
+    table_info = forecasts_conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+    columns = {row[1] for row in table_info}
+    primary_key = tuple(row[1] for row in sorted(table_info, key=lambda row: row[5]) if row[5])
+    if columns.issuperset(required_columns) and primary_key == primary_key_columns:
+        return
+
+    legacy_name = f"{table_name}_legacy"
+    suffix = 1
+    while forecasts_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (legacy_name,),
+    ).fetchone():
+        suffix += 1
+        legacy_name = f"{table_name}_legacy_{suffix}"
+
+    forecasts_conn.execute(f'ALTER TABLE "{table_name}" RENAME TO "{legacy_name}"')
+    forecasts_conn.execute(create_sql)
+    legacy_info = forecasts_conn.execute(f'PRAGMA table_info("{legacy_name}")').fetchall()
+    legacy_columns = {row[1] for row in legacy_info}
+    select_columns = []
+    for column in preserved_columns:
+        if column in legacy_columns:
+            if column in {"policy", "scenario"}:
+                select_columns.append(f"COALESCE({column}, '__legacy_pooled__')")
+            else:
+                select_columns.append(column)
+        elif column in {"policy", "scenario"}:
+            select_columns.append("'__legacy_pooled__'")
+        else:
+            select_columns.append("NULL")
+    forecasts_conn.execute(
+        f"INSERT INTO {table_name} ({', '.join(preserved_columns)}) "
+        f"SELECT {', '.join(select_columns)} FROM {legacy_name}"
+    )
+    forecasts_conn.execute(f'DROP TABLE "{legacy_name}"')
+
+
+def recalculate_forecast_metrics(
+    forecasts_conn: sqlite3.Connection,
+    run_id: str,
+    policy: str,
+    scenario: str,
+) -> None:
+    """Rebuild forecast RMSE series and next-step summaries for one run.
+
+    RMSE values are pooled across households and calculated only where both a
+    prediction and its actual value are available.
+    """
+    _ensure_forecasts_table(forecasts_conn)
+    _ensure_metric_table(
+        forecasts_conn,
+        "forecast_metrics",
+        """
+        CREATE TABLE IF NOT EXISTS forecast_metrics (
+            run_id TEXT NOT NULL,
+            policy TEXT NOT NULL,
+            scenario TEXT NOT NULL,
+            target TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            axis_value INTEGER NOT NULL,
+            rmse REAL NOT NULL,
+            sample_count INTEGER NOT NULL,
+            PRIMARY KEY (run_id, policy, scenario, target, metric, axis_value)
+        )
+        """,
+        ("run_id", "policy", "scenario", "target", "metric", "axis_value", "rmse", "sample_count"),
+        ("run_id", "policy", "scenario", "target", "metric", "axis_value"),
+        ("run_id", "policy", "scenario", "target", "metric", "axis_value", "rmse", "sample_count"),
+    )
+    _ensure_metric_table(
+        forecasts_conn,
+        "forecast_summaries",
+        """
+        CREATE TABLE IF NOT EXISTS forecast_summaries (
+            run_id TEXT NOT NULL,
+            policy TEXT NOT NULL,
+            scenario TEXT NOT NULL,
+            target TEXT NOT NULL,
+            next_step_rmse REAL NOT NULL,
+            next_step_sample_count INTEGER NOT NULL,
+            PRIMARY KEY (run_id, policy, scenario, target)
+        )
+        """,
+        ("run_id", "policy", "scenario", "target", "next_step_rmse", "next_step_sample_count"),
+        ("run_id", "policy", "scenario", "target"),
+        ("run_id", "policy", "scenario", "target", "next_step_rmse", "next_step_sample_count"),
+    )
+
+    grouped_squared_errors: dict[tuple[str, str, int], tuple[float, int]] = {}
+    next_step_squared_errors: dict[str, tuple[float, int]] = {}
+
+    rows = forecasts_conn.execute(
+        """
+        SELECT target, timestep, horizon, prediction, actual
+        FROM forecasts
+        WHERE run_id = ? AND policy = ? AND scenario = ?
+          AND prediction IS NOT NULL AND actual IS NOT NULL
+        """,
+        (run_id, policy, scenario),
+    ).fetchall()
+
+    for target, timestep, horizon, prediction, actual in rows:
+        error = float(prediction) - float(actual)
+        squared_error = error * error
+        if not math.isfinite(squared_error):
+            continue
+
+        axes = (
+            ("rmse_by_horizon", int(horizon)),
+            ("rmse_by_forecast_timestep", int(timestep)),
+            ("rmse_by_target_timestep", int(timestep) + int(horizon)),
+        )
+        for metric, axis_value in axes:
+            key = (str(target), metric, axis_value)
+            sum_squared_errors, sample_count = grouped_squared_errors.get(key, (0.0, 0))
+            grouped_squared_errors[key] = (sum_squared_errors + squared_error, sample_count + 1)
+
+        if int(horizon) == 1:
+            sum_squared_errors, sample_count = next_step_squared_errors.get(str(target), (0.0, 0))
+            next_step_squared_errors[str(target)] = (sum_squared_errors + squared_error, sample_count + 1)
+
+    forecasts_conn.execute(
+        "DELETE FROM forecast_metrics WHERE run_id = ? AND policy = ? AND scenario = ?",
+        (run_id, policy, scenario),
+    )
+    forecasts_conn.execute(
+        "DELETE FROM forecast_summaries WHERE run_id = ? AND policy = ? AND scenario = ?",
+        (run_id, policy, scenario),
+    )
+    forecasts_conn.executemany(
+        """
+        INSERT INTO forecast_metrics (
+            run_id, policy, scenario, target, metric, axis_value, rmse, sample_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (run_id, policy, scenario, target, metric, axis_value, math.sqrt(sum_squared_errors / sample_count), sample_count)
+            for (target, metric, axis_value), (sum_squared_errors, sample_count)
+            in grouped_squared_errors.items()
+        ],
+    )
+    forecasts_conn.executemany(
+        """
+        INSERT INTO forecast_summaries (
+            run_id, policy, scenario, target, next_step_rmse, next_step_sample_count
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (run_id, policy, scenario, target, math.sqrt(sum_squared_errors / sample_count), sample_count)
+            for target, (sum_squared_errors, sample_count) in next_step_squared_errors.items()
+        ],
+    )
+    forecasts_conn.commit()
 
 
 def _history_as_dict(history: Any) -> dict[int, Any]:

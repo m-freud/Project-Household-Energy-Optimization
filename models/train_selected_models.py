@@ -18,7 +18,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 FEATURE_ROOT = ROOT_DIR / "training" / "features" / "feature_parquets"
 TUNING_ROOT = ROOT_DIR / "training" / "tuning"
 MODEL_ROOT = ROOT_DIR / "models"
-DIRECT_HORIZONS = (8, 16, 32, 64)
+LOAD_DIRECT_HORIZONS = (8, 16, 32, 64, 80)
+PV_DIRECT_HORIZONS = (8, 16, 32, 64)
 SPLITS_TO_FIT = ("train", "validation")
 IDENTIFIER_COLUMNS = {"profile_id", "household_id", "date", "ev_key", "phase"}
 TARGET_PATTERN = re.compile(r"y\d+")
@@ -136,7 +137,11 @@ def _read_best_params(dataset: Dataset, horizon: int | None) -> dict[str, Any]:
 
 def _target_column(dataset: Dataset, horizon: int | None) -> str:
     if horizon is not None:
-        if dataset not in {"load", "pv"} or horizon not in DIRECT_HORIZONS:
+        supported_horizons = {
+            "load": LOAD_DIRECT_HORIZONS,
+            "pv": PV_DIRECT_HORIZONS,
+        }.get(dataset, ())
+        if horizon not in supported_horizons:
             raise ValueError(f"Unsupported direct target: {dataset} t+{horizon}")
         return f"y{horizon}"
     return "next_value" if dataset in {"load", "pv"} else "next_state"
@@ -215,8 +220,13 @@ def _fit_and_save(
     return output_paths[0]
 
 
-def train_selected_models(datasets: tuple[Dataset, ...] = ("load", "pv", "ev1", "ev2")) -> None:
+def train_selected_models(
+    datasets: tuple[Dataset, ...] = ("load", "pv", "ev1", "ev2"),
+    only_horizon: int | None = None,
+) -> None:
     """Fit selected single-step and direct-anchor XGBoost models on train+validation."""
+    if only_horizon is not None and datasets != ("load",):
+        raise ValueError("Training one direct horizon requires --targets load")
     for dataset in datasets:
         raw_training = (
             _read_load_split("train")
@@ -229,11 +239,14 @@ def train_selected_models(datasets: tuple[Dataset, ...] = ("load", "pv", "ev1", 
             else pv_ev_hypam_sweep._get_feature_columns(raw_training, dataset)
         )
         training_frame, feature_columns = _read_and_rebuild(dataset, feature_columns)
-        horizons: tuple[int | None, ...] = (
-            (None, *DIRECT_HORIZONS)
-            if dataset in {"load", "pv"}
-            else (None,)
-        )
+        if only_horizon is not None:
+            horizons: tuple[int | None, ...] = (only_horizon,)
+        elif dataset == "load":
+            horizons = (None, *LOAD_DIRECT_HORIZONS)
+        elif dataset == "pv":
+            horizons = (None, *PV_DIRECT_HORIZONS)
+        else:
+            horizons = (None,)
         for horizon in horizons:
             params = _read_best_params(dataset, horizon)
             _fit_and_save(
@@ -259,8 +272,14 @@ def main() -> None:
         default=["load", "pv", "ev1", "ev2"],
         help="Targets to train (default: all load, PV, EV1, and EV2 models).",
     )
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        choices=LOAD_DIRECT_HORIZONS,
+        help="Train only this direct load horizon; use together with --targets load.",
+    )
     args = parser.parse_args()
-    train_selected_models(tuple(args.targets))
+    train_selected_models(tuple(args.targets), only_horizon=args.horizon)
 
 
 if __name__ == "__main__":

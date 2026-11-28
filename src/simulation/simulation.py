@@ -35,6 +35,7 @@ from src.simulation._sim_utils.save_results import (
     load_household_results_to_sqlite,
     load_results_payload_to_sqlite,
     load_forecasts_payload_to_sqlite,
+    recalculate_forecast_metrics,
 )
 from typing import Callable
 
@@ -214,6 +215,8 @@ class Simulation:
             CREATE TABLE IF NOT EXISTS forecasts (
                 run_id TEXT,
                 household_id INTEGER,
+                policy TEXT,
+                scenario TEXT,
                 target TEXT,
                 predictor TEXT,
                 timestep INTEGER,
@@ -221,10 +224,23 @@ class Simulation:
                 prediction REAL,
                 actual REAL
             )''')
+
+        forecast_columns = {
+            row[1]
+            for row in self.forecasts_cursor.execute("PRAGMA table_info(forecasts)").fetchall()
+        }
+        for column in ("policy", "scenario"):
+            if column not in forecast_columns:
+                self.forecasts_cursor.execute(f"ALTER TABLE forecasts ADD COLUMN {column} TEXT")
         
         self.forecasts_cursor.execute('''
             CREATE INDEX IF NOT EXISTS idx_forecasts
             ON forecasts(run_id, target, timestep, horizon)
+        ''')
+
+        self.forecasts_cursor.execute('''
+            CREATE INDEX IF NOT EXISTS idx_forecasts_run_policy_scenario
+            ON forecasts(run_id, policy, scenario)
         ''')
         
         self.forecasts_conn.commit()
@@ -500,6 +516,8 @@ class Simulation:
                 {
                     "run_id": current_run_id,
                     "household_id": household.household_id,
+                    "policy": controller.name,
+                    "scenario": scenario.name,
                     "predictor": predictor.__class__.__name__ if predictor is not None else None,
                     "forecast_log": {
                         target: list(values.items())
@@ -534,29 +552,37 @@ class Simulation:
             ]
 
         if parallel_households and len(selected_households) > 1:
-            return self.run_all_households_parallel(
+            results = self.run_all_households_parallel(
                 run_context,
                 selected_households,
                 parallel_workers=parallel_workers,
                 write_results_to_sqlite=write_results_to_sqlite,
                 on_household_complete=on_household_complete,
             )
+        else:
+            results = {
+                "net_costs": [],
+                "net_loads": [],
+                "total_costs": [],
+                "total_consumptions": [],
+            }
 
-        results = {
-            "net_costs": [],
-            "net_loads": [],
-            "total_costs": [],
-            "total_consumptions": [],
-        }
+            for household_id in selected_households:
+                household = self.run_household(household_id, run_context, write_results_to_sqlite=write_results_to_sqlite)
+                results["net_costs"].append(household.net_cost)
+                results["net_loads"].append(household.net_load)
+                results["total_costs"].append(float(household.total_cost))
+                results["total_consumptions"].append(float(household.total_consumption))
+                if on_household_complete is not None:
+                    on_household_complete(run_context)
 
-        for household_id in selected_households:
-            household = self.run_household(household_id, run_context, write_results_to_sqlite=write_results_to_sqlite)
-            results["net_costs"].append(household.net_cost)
-            results["net_loads"].append(household.net_load)
-            results["total_costs"].append(float(household.total_cost))
-            results["total_consumptions"].append(float(household.total_consumption))
-            if on_household_complete is not None:
-                on_household_complete(run_context)
+        if write_results_to_sqlite and selected_households:
+            recalculate_forecast_metrics(
+                self.forecasts_conn,
+                run_context.run_id,
+                run_context.controller_name or "",
+                run_context.scenario.name,
+            )
 
         return results
 

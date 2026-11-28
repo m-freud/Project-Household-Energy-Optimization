@@ -19,7 +19,7 @@ FEATURE_DIR = ROOT_DIR / "training" / "features" / "feature_parquets" / "load"
 LOAD_OUTPUT_DIR = Path(__file__).resolve().parent / "load"
 SINGLE_STEP_OUTPUT_DIR = LOAD_OUTPUT_DIR / "single_step"
 TARGET_COLUMN = "next_value"
-DIRECT_HORIZONS = (8, 16, 32, 64)
+DIRECT_HORIZONS = (8, 16, 32, 64, 80)
 IDENTIFIER_COLUMNS = {"profile_id", "household_id", "date"}
 TARGET_PATTERN = re.compile(r"y\d+")
 BASE_MODEL_PARAMS: dict[str, Any] = {
@@ -33,6 +33,15 @@ LOAD_GRID_1 = {
     "learning_rate": [0.01, 0.02, 0.03, 0.05, 0.1],
 }
 FORECAST_START_TIMESTEPS = tuple(range(12, 85, 12))
+
+
+def direct_horizon_start_timesteps(horizon: int) -> tuple[int, ...]:
+    """Return validation starts with valid targets for a direct horizon."""
+    if horizon == 80:
+        # The regular 12-step grid leaves only timestep 12 for h=80, whose
+        # PV target is always at night. Use every valid start for this horizon.
+        return tuple(range(1, 97 - horizon + 1))
+    return tuple(t for t in FORECAST_START_TIMESTEPS if t + horizon <= 96)
 
 
 def build_param_grid(grid: dict[str, list[Any]]) -> list[dict[str, Any]]:
@@ -264,7 +273,13 @@ def _get_direct_data(
 
     valid_rows = frame[target_column].ne(-1)
     if forecast_starts_only:
-        valid_rows &= frame["timestep"].isin(FORECAST_START_TIMESTEPS)
+        horizon_match = re.fullmatch(r"y(\d+)", target_column)
+        starts = (
+            direct_horizon_start_timesteps(int(horizon_match.group(1)))
+            if horizon_match
+            else FORECAST_START_TIMESTEPS
+        )
+        valid_rows &= frame["timestep"].isin(starts)
     valid_frame = frame.loc[valid_rows]
     if valid_frame.empty:
         start_detail = (
@@ -303,7 +318,7 @@ def _score_direct_horizon(
 
     if target_column not in frame.columns:
         raise ValueError(f"{split} data is missing target column '{target_column}'")
-    start_mask = frame["timestep"].isin(FORECAST_START_TIMESTEPS)
+    start_mask = frame["timestep"].isin(direct_horizon_start_timesteps(horizon))
     target_valid_mask = frame[target_column].ne(-1)
     evaluation_frame = frame.loc[start_mask & target_valid_mask].copy()
     if evaluation_frame.empty:

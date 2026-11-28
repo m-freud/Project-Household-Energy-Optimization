@@ -119,7 +119,7 @@ def _load_composite_model_bank(
 ) -> dict[int, TXGBModel]:
     model_dir = model_directories_by_target[target] / "per_horizon_single_step"
     anchor_horizons = {
-        "base_load": (1, 8, 16, 32, 64),
+        "base_load": (1, 8, 16, 32, 64, 80),
         "pv_gen": (1, 8, 16, 32, 64),
         "ev1_status": (1,),
         "ev2_status": (1,),
@@ -385,7 +385,10 @@ def build_controller_factories(
     }
     predictor_builders = {
         "mpc_single_step": build_single_step_predictor,
-        "mpc_multi_model": build_multi_model_predictor,
+        "mpc_multi_model": partial(
+            build_multi_model_predictor,
+            interpolation="linear",
+        ),
         "mpc_multi_model_recursive": partial(
             build_multi_model_predictor,
             interpolation="recursive",

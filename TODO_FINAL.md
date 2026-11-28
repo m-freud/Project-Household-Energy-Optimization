@@ -13,3 +13,11 @@ wenn wir das haben: verify that anchored is slightly more accurate than single s
 on that basis: confirm that the net cost is basically the same anyway (bisheriges ergebnis)
 clean up predictor files (de-spaghettify / de-slop), esp. anchored pred.
 readme
+
+
+
+???
+make anchored recursive approach count?
+
+-> also man wird ja paar tests machen können 
+

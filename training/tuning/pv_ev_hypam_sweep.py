@@ -24,6 +24,7 @@ from training.tuning.pred_hypam_sweep import (
     FORECAST_START_TIMESTEPS,
     LOAD_GRID_1,
     build_param_grid,
+    direct_horizon_start_timesteps,
 )
 
 
@@ -51,6 +52,11 @@ def _validate_target(target: str, horizon: int | None = None) -> None:
         raise ValueError(
             "Direct horizons are supported only for PV and must be one of "
             f"{DIRECT_HORIZONS}"
+        )
+    if target == "pv" and horizon == 80:
+        raise ValueError(
+            "PV horizon 80 has only zero-valued validation targets in the current "
+            "dataset, so a parameter sweep would not compare models meaningfully."
         )
 
 
@@ -122,7 +128,13 @@ def _get_valid_data(
 
     valid_rows = frame[target_column].ne(-1)
     if forecast_starts_only:
-        valid_rows &= frame["timestep"].isin(FORECAST_START_TIMESTEPS)
+        horizon_match = re.fullmatch(r"y(\d+)", target_column)
+        starts = (
+            direct_horizon_start_timesteps(int(horizon_match.group(1)))
+            if horizon_match
+            else FORECAST_START_TIMESTEPS
+        )
+        valid_rows &= frame["timestep"].isin(starts)
     valid_frame = frame.loc[valid_rows]
     if valid_frame.empty:
         raise ValueError(f"No valid '{target_column}' rows found in {split} data")
@@ -505,7 +517,7 @@ def _score_direct_pv(
         raise ValueError(f"{split} data is missing columns: {missing_columns}")
 
     evaluation_rows = frame.loc[
-        frame["timestep"].isin(FORECAST_START_TIMESTEPS)
+        frame["timestep"].isin(direct_horizon_start_timesteps(horizon))
         & frame[target_column].ne(-1)
     ].copy()
     if evaluation_rows.empty:
