@@ -1,0 +1,39 @@
+{
+  "seed": 42,
+  "anchors": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64
+  ],
+  "selected_households": [
+    125463,
+    136407,
+    169310,
+    174968,
+    183144
+  ],
+  "test_profiles": 100,
+  "train_profiles_global": 800,
+  "test_split_source": "training\\features\\feature_parquets\\load\\test",
+  "database": "sqlite\\source_runtime_intra_load.db",
+  "feature_additions": [
+    "day_of_week (Monday=0)",
+    "is_weekend"
+  ],
+  "personalized_training_policy": "all complete days for the held-out household except its exact official test profiles",
+  "limitations": [
+    "The existing profile-level split is retained; personal training may include dates later than a held-out day.",
+    "RMSE is evaluated on the five official test households, not the 250 runtime constructs.",
+    "Net cost is intentionally not run in this first RMSE-focused experiment."
+  ],
+  "outputs": [
+    "training\\experiments\\intra_household_load\\results\\intra_load_20261128_174947_profile_metrics.csv",
+    "training\\experiments\\intra_household_load\\results\\intra_load_20261128_174947_horizon_curves.csv",
+    "training\\experiments\\intra_household_load\\results\\intra_load_20261128_174947_one_step_metrics.csv",
+    "training\\experiments\\intra_household_load\\results\\intra_load_20261128_174947_summary.csv"
+  ]
+}
