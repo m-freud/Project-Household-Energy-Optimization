@@ -20,7 +20,7 @@ from src.simulation.controllers.stepwise.stepwise_controller import StepwiseCont
 from src.simulation.household import Household
 from src.simulation.scenarios.scenario import Scenario
 from src.runtime_config import RuntimeConfig
-from typing import Callable, TypeVar
+from typing import TypeVar
 from xgboost import XGBClassifier, XGBRegressor
 import re
 
