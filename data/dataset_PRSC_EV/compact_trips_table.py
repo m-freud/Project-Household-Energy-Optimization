@@ -44,6 +44,12 @@ trips_df.drop(columns=['fake_ends', 'fake_distance'], inplace=True)
 # keep: to_home,from_home,from_work,to_work,tour_h_h,tour_h_w,tour_w_h,tour_w_w but change all t/f to bool
 trips_df[['to_home', 'from_home', 'from_work', 'to_work', 'tour_h_h', 'tour_h_w', 'tour_w_h', 'tour_w_w', 'experiment']] = trips_df[['to_home', 'from_home', 'from_work', 'to_work', 'tour_h_h', 'tour_h_w', 'tour_w_h', 'tour_w_w', 'experiment']] == 't'
 
+# add work_day column: True if to_work, from_work, tour_h_w, tour_w_h, tour_w_w are True, for any trip of the day
+work_columns = ['to_work', 'from_work', 'tour_h_w', 'tour_w_h', 'tour_w_w']
+work_trip = trips_df[work_columns].any(axis=1)
+trips_df['work_day'] = work_trip.groupby(
+    [trips_df['veh_id'], trips_df['date']]
+).transform('any')
 # sort
 trips_df.sort_values(by=['veh_id', 'date', 'start_time'], inplace=True)
 
@@ -58,6 +64,7 @@ trips_df = trips_df[[
     'day_of_week', 'day_of_week_str',
     'to_home', 'from_home', 'from_work', 'to_work',
     'tour_h_h', 'tour_h_w', 'tour_w_h', 'tour_w_w',
+    'work_day',
     'experiment'
 ]]
 

@@ -18,6 +18,7 @@ RAW_METER_DIR = CH_DIR / "smart_meter_data"
 FILTERED_METER_DIR = CH_DIR / "smart_meter_data_filtered"
 PV_DIR = ROOT_DIR / "data" / "dataset_DE_PV"
 EV_DIR = ROOT_DIR / "data" / "dataset_VISTA_EV"
+PSRC_TRIPS_CSV = ROOT_DIR / "data" / "dataset_PRSC_EV" / "gpstrips_filtered.csv"
 STAGING_DIR = ROOT_DIR / "sqlite" / "staging"
 
 PV_COLUMNS = (
@@ -74,6 +75,11 @@ STEPS: tuple[tuple[str, Path | None], ...] = (
         "Select German PV runtime pool",
         Path("src/ingestion/external_data/pv/select_ext_runtime_profiles.py"),
     ),
+    # EV:
+    # filter
+    # build staging database
+    # calculate metadata
+    # distribute runtime/training A/B from metadata
     (
         "Filter VISTA EV1 commute pairs",
         Path("data/dataset_VISTA_EV/create_work_commute_pairs_table.py"),
@@ -93,6 +99,10 @@ STEPS: tuple[tuple[str, Path | None], ...] = (
     (
         "Build VISTA EV2 staging database",
         Path("src/ingestion/external_data/ev2/create_ev2_database.py"),
+    ),
+    (
+        "Build PSRC EV status staging database",
+        Path("src/ingestion/external_data/ev_psrc/create_ev_psrc_database.py"),
     ),
     # (
     #     "Calculate VISTA EV2 metadata",
@@ -118,6 +128,7 @@ def _required_inputs() -> list[Path]:
         _resolve_path(excel_path),
         EV_DIR / "T_VISTA1218_V1.csv",
         PV_DIR / "pv_data_raw.csv",
+        PSRC_TRIPS_CSV,
     ]
     if _has_csv_files(RAW_METER_DIR):
         inputs.append(CH_DIR / "metadata.csv")
@@ -277,6 +288,12 @@ def _verify_outputs() -> None:
             "ev2_distances",
             "ev2_persons",
             "ev2_metadata",
+        },
+        STAGING_DIR / "PSRC_ev_status.db": {
+            "ev_status",
+            "ev_at_charging_station",
+            "ev_distances",
+            "ev_metadata",
         },
         ROOT_DIR / "sqlite" / "source_runtime.db": {
             "base_load",
