@@ -1,0 +1,11 @@
+{
+  "params": {
+    "n_estimators": 200,
+    "max_depth": 4,
+    "learning_rate": 0.05
+  },
+  "validation_metrics": {
+    "rmse": 0.3621811675598917,
+    "pooled_rmse": 0.40736363289436167
+  }
+}

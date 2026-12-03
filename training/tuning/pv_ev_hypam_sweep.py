@@ -33,10 +33,19 @@ FEATURE_ROOT = ROOT_DIR / "training" / "features" / "feature_parquets"
 OUTPUT_ROOT = Path(__file__).resolve().parent
 PV_FILENAME_PATTERN = "de_pv_features_*.parquet"
 EV_FILENAME_PATTERNS = {
+    "ev": "ev_status_features_*.parquet",
     "ev1": "ev1_status_features_*.parquet",
     "ev2": "ev2_status_features_*.parquet",
 }
-IDENTIFIER_COLUMNS = {"profile_id", "household_id", "date", "ev_key", "phase"}
+IDENTIFIER_COLUMNS = {
+    "profile_id",
+    "household_id",
+    "date",
+    "ev_key",
+    "phase",
+    "next_state",
+    "next_value",
+}
 TARGET_PATTERN = re.compile(r"y\d+")
 EV_CLASSES = (0, 1, 2)
 BASE_MODEL_PARAMS: dict[str, Any] = {
@@ -46,8 +55,8 @@ BASE_MODEL_PARAMS: dict[str, Any] = {
 
 
 def _validate_target(target: str, horizon: int | None = None) -> None:
-    if target not in {"pv", "ev1", "ev2"}:
-        raise ValueError(f"Unsupported target '{target}'; expected pv, ev1, or ev2")
+    if target not in {"pv", "ev", "ev1", "ev2"}:
+        raise ValueError(f"Unsupported target '{target}'; expected pv or ev")
     if horizon is not None and (target != "pv" or horizon not in DIRECT_HORIZONS):
         raise ValueError(
             "Direct horizons are supported only for PV and must be one of "
@@ -75,7 +84,10 @@ def _read_split(target: str, split: str) -> pd.DataFrame:
     pattern = (
         PV_FILENAME_PATTERN if target == "pv" else EV_FILENAME_PATTERNS[target]
     )
-    split_dir = FEATURE_ROOT / target / split
+    split_dir = FEATURE_ROOT / target
+    if target in {"pv", "ev"}:
+        split_dir /= "lateral"
+    split_dir /= split
     parquet_paths = sorted(split_dir.glob(pattern))
     if not parquet_paths:
         raise FileNotFoundError(f"No {target} feature Parquets found in {split_dir}")
@@ -198,6 +210,43 @@ def _classification_metrics(actual: list[int], predicted: list[int]) -> dict[str
         "accuracy": float(accuracy_score(actual, predicted)),
         "balanced_accuracy": float(np.mean(recalls)),
     }
+
+
+def _score_one_step(
+    model: XGBRegressor | XGBClassifier,
+    frame: pd.DataFrame,
+    feature_columns: list[str],
+    target: str,
+    split: str,
+) -> tuple[dict[str, float], pd.DataFrame]:
+    target_column = "y1"
+    features, actual = _get_valid_data(
+        frame,
+        feature_columns,
+        target_column,
+        target,
+        split,
+    )
+    predicted = model.predict(features)
+    errors = frame.loc[
+        actual.index,
+        ["profile_id", "household_id", "date", "timestep"],
+    ].copy()
+    errors["actual"] = actual.to_numpy()
+    errors["predicted"] = predicted
+    if target == "pv":
+        errors["error"] = errors["predicted"] - errors["actual"]
+        metrics = {
+            "rmse": _profile_rmse(errors),
+            "pooled_rmse": float(np.sqrt(np.mean(np.square(errors["error"])))),
+        }
+    else:
+        errors["correct"] = errors["actual"] == errors["predicted"]
+        metrics = _classification_metrics(
+            errors["actual"].astype(int).tolist(),
+            errors["predicted"].astype(int).tolist(),
+        )
+    return metrics, errors.reset_index(drop=True)
 
 
 def _runtime_features(
@@ -551,33 +600,26 @@ def _score_direct_pv(
     return metrics, starts, evaluation_rows[columns].reset_index(drop=True)
 
 
-def _sweep_single_step(target: str) -> pd.DataFrame:
+def _sweep_single_step(
+    target: str,
+    grid: dict[str, list[Any]] | None = None,
+) -> pd.DataFrame:
+    selected_grid = LOAD_GRID_1 if grid is None else grid
+    param_configs = build_param_grid(selected_grid)
     training = _read_split(target, "train")
     feature_columns = _get_feature_columns(training, target)
-    training = _build_runtime_feature_frame(
-        target,
-        training,
-        feature_columns,
-        "train",
-    )
-    target_column = _target_column(target)
     x_train, y_train = _get_valid_data(
         training,
         feature_columns,
-        target_column,
+        "y1",
         target,
         "train",
     )
-    validation = _build_runtime_feature_frame(
-        target,
-        _read_split(target, "validation"),
-        feature_columns,
-        "validation",
-    )
+    validation = _read_split(target, "validation")
     _get_valid_data(
         validation,
         feature_columns,
-        target_column,
+        "y1",
         target,
         "validation",
     )
@@ -585,25 +627,21 @@ def _sweep_single_step(target: str) -> pd.DataFrame:
     rows = []
     best_score = -float("inf") if target != "pv" else float("inf")
     best_errors = None
-    for index, params in enumerate(build_param_grid(LOAD_GRID_1), 1):
+    for index, params in enumerate(param_configs, 1):
         model = _make_model(target, params)
         model.fit(x_train, y_train)
-        recursive_metrics, next_metrics, errors = _score_recursive_single_step(
+        metrics, errors = _score_one_step(
             model,
             validation,
             feature_columns,
             target,
             "validation",
         )
-        score_column = "recursive_rmse" if target == "pv" else "macro_f1"
-        score = recursive_metrics[score_column]
+        score_column = "rmse" if target == "pv" else "macro_f1"
+        score = metrics[score_column]
         row = {
             **params,
-            **{f"validation_{key}": value for key, value in recursive_metrics.items()},
-            **{f"validation_{key}": value for key, value in next_metrics.items()},
-            "forecast_start_timesteps": ",".join(
-                map(str, FORECAST_START_TIMESTEPS)
-            ),
+            **{f"validation_{key}": value for key, value in metrics.items()},
         }
         rows.append(row)
         is_better = score < best_score if target == "pv" else score > best_score
@@ -611,25 +649,24 @@ def _sweep_single_step(target: str) -> pd.DataFrame:
             best_score = score
             best_errors = errors
         print(
-            f"[{index}/60] target={target} params={params} "
+            f"[{index}/{len(param_configs)}] target={target} params={params} "
             f"validation_{score_column}={score:.6f}"
         )
 
-    score_column = "validation_recursive_rmse" if target == "pv" else "validation_macro_f1"
+    score_column = "validation_rmse" if target == "pv" else "validation_macro_f1"
     results = pd.DataFrame(rows).sort_values(
         score_column,
         ascending=target == "pv",
         ignore_index=True,
     )
-    output_dir = OUTPUT_ROOT / target / "single_step"
+    output_dir = OUTPUT_ROOT / target / "lateral" / "y1"
     output_dir.mkdir(parents=True, exist_ok=True)
     results.to_csv(output_dir / "grid_results.csv", index=False)
     with (output_dir / "grid.json").open("w", encoding="utf-8") as file:
         json.dump(LOAD_GRID_1, file, indent=2)
     best = results.iloc[0]
     best_params = {
-        key: best[key].item() if hasattr(best[key], "item") else best[key]
-        for key in LOAD_GRID_1
+        key: type(selected_grid[key][0])(best[key]) for key in selected_grid
     }
     if best_errors is None:
         raise RuntimeError(f"No validation results were produced for {target}")
@@ -642,7 +679,6 @@ def _sweep_single_step(target: str) -> pd.DataFrame:
                     for column in best.index
                     if column.startswith("validation_")
                 },
-                "forecast_start_timesteps": list(FORECAST_START_TIMESTEPS),
             },
             file,
             indent=2,
@@ -653,7 +689,7 @@ def _sweep_single_step(target: str) -> pd.DataFrame:
 
 
 def _evaluate_single_step_test(target: str) -> dict[str, Any]:
-    output_dir = OUTPUT_ROOT / target / "single_step"
+    output_dir = OUTPUT_ROOT / target / "lateral" / "y1"
     best_path = output_dir / "best_params.json"
     if not best_path.is_file():
         raise FileNotFoundError(f"Missing selected hyperparameters at {best_path}")
@@ -662,43 +698,26 @@ def _evaluate_single_step_test(target: str) -> dict[str, Any]:
     params = best["params"]
     training = _read_split(target, "train")
     feature_columns = _get_feature_columns(training, target)
-    training = _build_runtime_feature_frame(
-        target,
-        training,
-        feature_columns,
-        "train",
-    )
-    validation = _build_runtime_feature_frame(
-        target,
-        _read_split(target, "validation"),
-        feature_columns,
-        "validation",
-    )
-    target_column = _target_column(target)
+    validation = _read_split(target, "validation")
     x_train, y_train = _get_valid_data(
         training,
         feature_columns,
-        target_column,
+        "y1",
         target,
         "train",
     )
     x_validation, y_validation = _get_valid_data(
         validation,
         feature_columns,
-        target_column,
+        "y1",
         target,
         "validation",
     )
-    test = _build_runtime_feature_frame(
-        target,
-        _read_split(target, "test"),
-        feature_columns,
-        "test",
-    )
+    test = _read_split(target, "test")
     _, y_test = _get_valid_data(
         test,
         feature_columns,
-        target_column,
+        "y1",
         target,
         "test",
     )
@@ -707,7 +726,7 @@ def _evaluate_single_step_test(target: str) -> dict[str, Any]:
         pd.concat([x_train, x_validation], ignore_index=True),
         pd.concat([y_train, y_validation], ignore_index=True),
     )
-    recursive_metrics, next_metrics, errors = _score_recursive_single_step(
+    test_metrics, errors = _score_one_step(
         model,
         test,
         feature_columns,
@@ -717,9 +736,7 @@ def _evaluate_single_step_test(target: str) -> dict[str, Any]:
     result = {
         "params": params,
         "validation_metrics": best["validation_metrics"],
-        "test_metrics": recursive_metrics,
-        "test_next_step_metrics": next_metrics,
-        "forecast_start_timesteps": list(FORECAST_START_TIMESTEPS),
+        "test_metrics": test_metrics,
         "train_validation_rows": len(y_train) + len(y_validation),
         "test_rows": len(y_test),
     }
@@ -735,12 +752,6 @@ def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
     target_column = f"y{horizon}"
     training = _read_split("pv", "train")
     feature_columns = _get_feature_columns(training, "pv")
-    training = _build_runtime_feature_frame(
-        "pv",
-        training,
-        feature_columns,
-        "train",
-    )
     x_train, y_train = _get_valid_data(
         training,
         feature_columns,
@@ -748,12 +759,7 @@ def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
         "pv",
         "train",
     )
-    validation = _build_runtime_feature_frame(
-        "pv",
-        _read_split("pv", "validation"),
-        feature_columns,
-        "validation",
-    )
+    validation = _read_split("pv", "validation")
     _get_valid_data(
         validation,
         feature_columns,
@@ -798,7 +804,7 @@ def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
     output_dir.mkdir(parents=True, exist_ok=True)
     results.to_csv(output_dir / "grid_results.csv", index=False)
     with (output_dir / "grid.json").open("w", encoding="utf-8") as file:
-        json.dump(LOAD_GRID_1, file, indent=2)
+        json.dump(selected_grid, file, indent=2)
     best = results.iloc[0]
     best_params = {
         key: best[key].item() if hasattr(best[key], "item") else best[key]
@@ -843,18 +849,7 @@ def _evaluate_direct_pv_test(horizon: int) -> dict[str, Any]:
     target_column = f"y{horizon}"
     training = _read_split("pv", "train")
     feature_columns = _get_feature_columns(training, "pv")
-    training = _build_runtime_feature_frame(
-        "pv",
-        training,
-        feature_columns,
-        "train",
-    )
-    validation = _build_runtime_feature_frame(
-        "pv",
-        _read_split("pv", "validation"),
-        feature_columns,
-        "validation",
-    )
+    validation = _read_split("pv", "validation")
     x_train, y_train = _get_valid_data(
         training,
         feature_columns,
@@ -869,12 +864,7 @@ def _evaluate_direct_pv_test(horizon: int) -> dict[str, Any]:
         "pv",
         "validation",
     )
-    test = _build_runtime_feature_frame(
-        "pv",
-        _read_split("pv", "test"),
-        feature_columns,
-        "test",
-    )
+    test = _read_split("pv", "test")
     _get_valid_data(
         test,
         feature_columns,
@@ -918,7 +908,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Tune recursive and direct XGBoost forecasts for PV and EV."
     )
-    parser.add_argument("--target", required=True, choices=("pv", "ev1", "ev2"))
+    parser.add_argument("--target", required=True, choices=("pv", "ev", "ev1", "ev2"))
     parser.add_argument(
         "--horizon",
         type=int,
