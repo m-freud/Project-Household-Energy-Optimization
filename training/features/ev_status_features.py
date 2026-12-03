@@ -294,6 +294,41 @@ def get_ev_status_features(
     return _add_ev_status_features(feature_df, group_cols=group_cols)
 
 
+def _add_ev_status_sequence_features(
+    feature_df: pd.DataFrame,
+    group_cols: tuple[str, ...],
+) -> pd.DataFrame:
+    feature_df = _add_trig_time_features(feature_df)
+    feature_df = _add_steps_in_current_state(feature_df, group_cols=group_cols)
+    feature_df = _add_phase_feature(feature_df, group_cols=group_cols)
+    return _add_lag_features(
+        feature_df,
+        source_column="status",
+        group_cols=group_cols,
+        lags=(1, 2, 4, 8),
+        pad_value=-1,
+        add_pad_flags=True,
+        output_prefix="status_lag",
+        dtype=int,
+    )
+
+
+def _add_ev_status_features_channel_neutral(
+    feature_df: pd.DataFrame,
+    group_cols: tuple[str, ...] = ("profile_id",),
+    target_fill_value: int = 0,
+) -> pd.DataFrame:
+    feature_df = _add_ev_status_sequence_features(feature_df, group_cols)
+    return _add_next_value_target(
+        feature_df,
+        source_column="status",
+        group_cols=group_cols,
+        target_column="next_state",
+        fill_value=target_fill_value,
+        dtype=int,
+    )
+
+
 def _add_ev_status_features(
     feature_df: pd.DataFrame,
     group_cols: tuple[str, ...] = ("household_id",),
@@ -301,19 +336,7 @@ def _add_ev_status_features(
 ) -> pd.DataFrame:
     status_group_cols = tuple(dict.fromkeys((*group_cols, "ev_key")))
 
-    feature_df = _add_trig_time_features(feature_df)
-    feature_df = _add_steps_in_current_state(feature_df, group_cols=status_group_cols)
-    feature_df = _add_phase_feature(feature_df, group_cols=status_group_cols)
-    feature_df = _add_lag_features(
-        feature_df,
-        source_column="status",
-        group_cols=status_group_cols,
-        lags=(1, 2, 4, 8),
-        pad_value=-1,
-        add_pad_flags=True,
-        output_prefix="status_lag",
-        dtype=int,
-    )
+    feature_df = _add_ev_status_sequence_features(feature_df, status_group_cols)
     feature_df = _add_allowed_commute_window_boundaries(feature_df)
     feature_df = _add_max_commute_steps(feature_df)
     feature_df = _add_steps_to_boundary_feature(feature_df)

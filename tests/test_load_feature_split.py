@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from models.load import train_models
-from training.features.feature_parquets.load import create_train_features
+from training.features.feature_parquets.load.lateral import create_train_features
 
 
 def test_household_splits_are_deterministic_and_disjoint():
@@ -122,6 +122,11 @@ def test_create_train_features_writes_disjoint_split_directories(
         profile = pd.read_parquet(parquet_path)
         assert len(profile) == create_train_features.PERIODS_PER_DAY
         assert profile["profile_id"].nunique() == 1
+        weekday_columns = [f"weekday_{day}" for day in range(7)]
+        month_columns = [f"month_{month}" for month in range(1, 13)]
+        assert profile[weekday_columns].sum(axis=1).eq(1).all()
+        assert profile[month_columns].sum(axis=1).eq(1).all()
+        assert profile["month_1"].eq(1).all()
         split_households[split] = set(profile["household_id"])
 
     assert split_households["train"].isdisjoint(split_households["test"])

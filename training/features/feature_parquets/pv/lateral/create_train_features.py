@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 
 
-ROOT_DIR = Path(__file__).resolve().parents[4]
+ROOT_DIR = Path(__file__).resolve().parents[5]
 OUTPUT_DIR = Path(__file__).resolve().parent
 DATABASE_PATH = ROOT_DIR / "sqlite" / "source_runtime_training.db"
 PERIODS_PER_DAY = 96
@@ -20,6 +20,9 @@ CHUNK_NAME_PATTERN = re.compile(r"de_pv_features_\d+-\d+\.parquet")
 sys.path.insert(0, str(ROOT_DIR))
 
 from training.features.pv_gen_features import _add_pv_gen_features  # noqa: E402
+from training.features.feature_parquets._calendar_features import (  # noqa: E402
+    _add_calendar_features,
+)
 
 
 def _get_player_columns(connection: sqlite3.Connection) -> list[str]:
@@ -157,9 +160,16 @@ def _make_daily_features(
         group_cols=group_cols,
         target_fill_value=-1.0,
     )
+    feature_df = _add_calendar_features(feature_df, date)
     grouped_values = feature_df.groupby(list(group_cols))["pv_gen"]
-    for offset in TARGET_OFFSETS:
-        feature_df[f"y{offset}"] = grouped_values.shift(-offset).fillna(-1.0).astype(float)
+    target_features = {
+        f"y{offset}": grouped_values.shift(-offset).fillna(-1.0).astype(float)
+        for offset in TARGET_OFFSETS
+    }
+    feature_df = pd.concat(
+        [feature_df, pd.DataFrame(target_features, index=feature_df.index)],
+        axis=1,
+    )
 
     leading_columns = ["profile_id", "household_id", "date", "timestep", "pv_gen"]
     feature_df = feature_df[leading_columns + [

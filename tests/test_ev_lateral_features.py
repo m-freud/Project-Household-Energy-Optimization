@@ -1,0 +1,104 @@
+import sqlite3
+
+import pandas as pd
+import pytest
+
+from training.features.feature_parquets.ev.lateral import create_train_features
+
+
+def _create_training_database(path):
+    profile_ids = ("1", "2", "3")
+    profile_columns = ", ".join(f'"{profile_id}" INTEGER' for profile_id in profile_ids)
+    with sqlite3.connect(path) as connection:
+        for table_name in ("ev1_status", "ev2_status"):
+            connection.execute(
+                f'CREATE TABLE "{table_name}" ("period" INTEGER, {profile_columns})'
+            )
+            connection.executemany(
+                f'INSERT INTO "{table_name}" VALUES (?, ?, ?, ?)',
+                [
+                    (
+                        period,
+                        int(period > 20),
+                        int(30 <= period <= 40),
+                        int(period > 50),
+                    )
+                    for period in range(1, 97)
+                ],
+            )
+        connection.execute("""
+            CREATE TABLE ev1_persons (
+                persid TEXT PRIMARY KEY,
+                HHID TEXT NOT NULL,
+                date TEXT NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE ev2_persons (
+                household_id INTEGER PRIMARY KEY,
+                persid TEXT NOT NULL UNIQUE,
+                HHID TEXT NOT NULL,
+                date TEXT NOT NULL
+            )
+        """)
+        metadata = [
+            (profile_id, f"veh-{profile_id}", f"2023-01-0{profile_id}")
+            for profile_id in profile_ids
+        ]
+        connection.executemany(
+            "INSERT INTO ev1_persons VALUES (?, ?, ?)",
+            metadata,
+        )
+        connection.executemany(
+            "INSERT INTO ev2_persons VALUES (?, ?, ?, ?)",
+            [
+                (int(profile_id), profile_id, vehicle_id, profile_date)
+                for profile_id, vehicle_id, profile_date in metadata
+            ],
+        )
+
+
+def test_ev_lateral_generation_writes_vehicle_day_splits(
+    tmp_path,
+    monkeypatch,
+):
+    database_path = tmp_path / "training.db"
+    output_dir = tmp_path / "ev" / "lateral"
+    _create_training_database(database_path)
+    monkeypatch.setattr(create_train_features, "DATABASE_PATH", database_path)
+    monkeypatch.setattr(create_train_features, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(create_train_features, "MAX_VEHICLE_DAYS", 3)
+
+    create_train_features.create_train_features()
+
+    profiles_by_split = {}
+    for split in ("train", "test", "validation"):
+        parquet_path = output_dir / split / "ev_status_features_1-1.parquet"
+        assert parquet_path.is_file()
+        frame = pd.read_parquet(parquet_path)
+        assert len(frame) == create_train_features.PERIODS_PER_DAY
+        assert frame["profile_id"].nunique() == 1
+        assert frame["veh_id"].nunique() == 1
+        assert "ev_key" not in frame
+        assert frame[[f"weekday_{day}" for day in range(7)]].sum(axis=1).eq(1).all()
+        profiles_by_split[split] = set(frame["veh_id"])
+
+    assert profiles_by_split["train"].isdisjoint(profiles_by_split["test"])
+    assert profiles_by_split["train"].isdisjoint(profiles_by_split["validation"])
+    assert profiles_by_split["test"].isdisjoint(profiles_by_split["validation"])
+
+
+def test_ev_lateral_generation_rejects_non_equivalent_status_tables(
+    tmp_path,
+    monkeypatch,
+):
+    database_path = tmp_path / "training.db"
+    _create_training_database(database_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute('UPDATE ev2_status SET "2" = 2 WHERE period = 1')
+
+    monkeypatch.setattr(create_train_features, "DATABASE_PATH", database_path)
+    monkeypatch.setattr(create_train_features, "OUTPUT_DIR", tmp_path / "features")
+
+    with pytest.raises(ValueError, match="status profiles differ"):
+        create_train_features.create_train_features()
