@@ -18,19 +18,32 @@ PV_FACTOR = 0.8
 
 
 def create_load_table(conn: sqlite3.Connection) -> None:
-    """load: only CH households that are not in runtime_pool_by_cp."""
+    """Create load training data without the households used by runtime."""
     conn.execute("ATTACH DATABASE ? AS ch", (str(CH_LOADS_DB),))
+    conn.execute("ATTACH DATABASE ? AS runtime", (str(SOURCE_RUNTIME_DB),))
     try:
         columns = [r[1] for r in conn.execute("PRAGMA ch.table_info(load)")][2:]
-        used = {r[0] for r in conn.execute("SELECT DISTINCT household_id FROM ch.runtime_pool_by_cp")}
+        used = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT source_household_id "
+                "FROM runtime.runtime_load_profiles"
+            )
+        }
+        if not used:
+            raise RuntimeError("Runtime load source mapping contains no households")
         training = [c for c in columns if c not in used]
         select_cols = ", ".join(f'"{c}"' for c in ["timestamp_utc", "period", *training])
 
         conn.execute('DROP TABLE IF EXISTS main."load"')
         conn.execute(f'CREATE TABLE main."load" AS SELECT {select_cols} FROM ch."load" ORDER BY timestamp_utc')
-        print(f"load: {len(training)} households")
-    finally:
         conn.commit()
+        print(f"load: {len(training)} households")
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("DETACH DATABASE runtime")
         conn.execute("DETACH DATABASE ch")
 
 

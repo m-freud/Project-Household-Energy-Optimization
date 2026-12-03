@@ -26,6 +26,7 @@ TIME_SERIES_TABLES_TO_REPLACE = (
     "ev2_at_home",
     "ev1_at_charging_station",
     "ev2_at_charging_station",
+    "runtime_load_profiles",
     "psrc_runtime_profiles",
 )
 
@@ -238,6 +239,16 @@ def replace_base_load() -> None:
         initial_cps = read_initial_cps(conn)
         pool = load_pool_by_cp(ch_conn, initial_cps)
         ensure_base_load_table(conn)
+        conn.execute("DROP TABLE IF EXISTS runtime_load_profiles")
+        conn.execute("""
+            CREATE TABLE runtime_load_profiles (
+                household_id INTEGER PRIMARY KEY,
+                source_household_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                init_cp REAL NOT NULL,
+                UNIQUE (source_household_id, date)
+            )
+        """)
 
         selected_source_ids = {
             source_id for entries in pool.values() for source_id, _ in entries
@@ -246,6 +257,7 @@ def replace_base_load() -> None:
             f"Selected {RUNTIME_LOAD_DAYS_PER_SOURCE} days from each of "
             f"{len(selected_source_ids)} CH households, preserving CP quotas"
         )
+        mapping_rows = []
         for household_id in range(1, N_PLAYERS + 1):
             cp = initial_cps[household_id]
             idx = next_idx[cp]
@@ -259,8 +271,22 @@ def replace_base_load() -> None:
                 f'UPDATE "base_load" SET "{household_id}" = ? WHERE period = ?',
                 [(v, p) for p, v in enumerate(values, start=1)],
             )
+            mapping_rows.append(
+                (household_id, ch_household_id, date, cp)
+            )
             print(f"player {household_id:3d} (cp {cp}) <- CH {ch_household_id} {date}")
+        conn.executemany(
+            """
+            INSERT INTO runtime_load_profiles
+                (household_id, source_household_id, date, init_cp)
+            VALUES (?, ?, ?, ?)
+            """,
+            mapping_rows,
+        )
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
         ch_conn.close()

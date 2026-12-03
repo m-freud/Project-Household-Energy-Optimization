@@ -264,6 +264,7 @@ def _verify_outputs() -> None:
             "ev2_max_charge",
             "ev1_buy_price",
             "ev2_buy_price",
+            "runtime_load_profiles",
             "psrc_runtime_profiles",
         },
         ROOT_DIR / "sqlite" / "source_runtime_training.db": {

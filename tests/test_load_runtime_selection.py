@@ -1,6 +1,7 @@
 import sqlite3
 from datetime import date, timedelta
 
+from src.ingestion.external_data import create_training_tables
 from src.ingestion.external_data.create_replacement_db import load_pool_by_cp
 
 
@@ -117,3 +118,58 @@ def test_load_runtime_selection_fails_when_cp_quotas_are_unavailable():
         raise AssertionError("Expected CP-infeasible load candidates to fail")
     finally:
         connection.close()
+
+
+def test_load_training_excludes_only_the_ten_runtime_sources(
+    tmp_path,
+    monkeypatch,
+):
+    ch_path = tmp_path / "ch.db"
+    runtime_path = tmp_path / "runtime.db"
+    household_columns = ", ".join(
+        f'"{household_id}" REAL' for household_id in range(1, 82)
+    )
+    with sqlite3.connect(ch_path) as connection:
+        connection.execute(
+            f'CREATE TABLE load (timestamp_utc TEXT, period INTEGER, {household_columns})'
+        )
+        connection.execute("""
+            CREATE TABLE runtime_pool_by_cp (
+                init_cp REAL,
+                household_id TEXT,
+                date TEXT
+            )
+        """)
+        connection.executemany(
+            "INSERT INTO runtime_pool_by_cp VALUES (3.45, ?, '2020-01-01')",
+            [(str(household_id),) for household_id in range(1, 41)],
+        )
+
+    with sqlite3.connect(runtime_path) as connection:
+        connection.execute("""
+            CREATE TABLE runtime_load_profiles (
+                household_id INTEGER PRIMARY KEY,
+                source_household_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                init_cp REAL NOT NULL
+            )
+        """)
+        connection.executemany(
+            "INSERT INTO runtime_load_profiles VALUES (?, ?, ?, 3.45)",
+            [
+                (player_id, str((player_id - 1) // 25 + 1), f"2020-01-{player_id:02}")
+                for player_id in range(1, 251)
+            ],
+        )
+
+    monkeypatch.setattr(create_training_tables, "CH_LOADS_DB", ch_path)
+    monkeypatch.setattr(create_training_tables, "SOURCE_RUNTIME_DB", runtime_path)
+    with sqlite3.connect(":memory:") as connection:
+        create_training_tables.create_load_table(connection)
+        training_columns = [
+            row[1]
+            for row in connection.execute('PRAGMA table_info("load")')
+            if row[1] not in {"timestamp_utc", "period"}
+        ]
+
+    assert training_columns == [str(i) for i in range(11, 82)]
