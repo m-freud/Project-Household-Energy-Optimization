@@ -21,7 +21,7 @@ FEATURE_DIR = (
 LOAD_OUTPUT_DIR = Path(__file__).resolve().parent / "load"
 SINGLE_STEP_OUTPUT_DIR = LOAD_OUTPUT_DIR / "lateral" / "y1"
 TARGET_COLUMN = "y1"
-DIRECT_HORIZONS = (8, 16, 32, 64, 80)
+DIRECT_HORIZONS = (2, 4, 8, 16, 32, 64, 80)
 IDENTIFIER_COLUMNS = {"profile_id", "household_id", "date", "next_value"}
 TARGET_PATTERN = re.compile(r"y\d+")
 BASE_MODEL_PARAMS: dict[str, Any] = {
@@ -33,6 +33,10 @@ LOAD_GRID_1 = {
     "n_estimators": [100, 200, 300],
     "max_depth": [2, 3, 4, 5],
     "learning_rate": [0.01, 0.02, 0.03, 0.05, 0.1],
+}
+DIRECT_GRID_1 = {
+    **LOAD_GRID_1,
+    "n_estimators": [100],
 }
 FORECAST_START_TIMESTEPS = tuple(range(12, 85, 12))
 
@@ -213,6 +217,7 @@ def _score_recursive_full_day(
                 current_base_load=state["current"],
                 base_load_history=state["history"],
                 required_features=feature_columns,
+                profile_date=state["date"],
             )
             if current_timestep == state["start_timestep"]:
                 for column, expected_value in state["expected_start_features"].items():
@@ -558,7 +563,7 @@ def direct_horizon_sweep(
             f"Unsupported direct horizon {horizon}; expected one of {DIRECT_HORIZONS}"
         )
 
-    selected_grid = LOAD_GRID_1 if grid is None else grid
+    selected_grid = DIRECT_GRID_1 if grid is None else grid
     param_configs = build_param_grid(selected_grid)
     target_column = f"y{horizon}"
 

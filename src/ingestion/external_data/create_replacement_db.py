@@ -26,7 +26,10 @@ TIME_SERIES_TABLES_TO_REPLACE = (
     "ev2_at_home",
     "ev1_at_charging_station",
     "ev2_at_charging_station",
+    "ev1_status",
+    "ev2_status",
     "runtime_load_profiles",
+    "runtime_pv_profiles",
     "psrc_runtime_profiles",
 )
 
@@ -332,8 +335,18 @@ def replace_pv_gen() -> None:
                 for period in range(1, N_PERIODS + 1)
             ],
         )
+        conn.execute("DROP TABLE IF EXISTS runtime_pv_profiles")
+        conn.execute("""
+            CREATE TABLE runtime_pv_profiles (
+                household_id INTEGER PRIMARY KEY,
+                source_household_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                shift_periods INTEGER NOT NULL
+            )
+        """)
 
         # cycle through the pool again once all days are used
+        mapping_rows = []
         for i, (household_id, total_orig) in enumerate(targets):
             src_id, date, total_new, shift_periods = pool[i % len(pool)]
             if not src_id.replace("_", "").isalnum():
@@ -363,10 +376,21 @@ def replace_pv_gen() -> None:
                     for period in range(1, N_PERIODS + 1)
                 ],
             )
+            mapping_rows.append(
+                (int(household_id), str(src_id), str(date), shift)
+            )
             print(
                 f"pv player {household_id:3d} <- DE {src_id} {date} "
                 f"(shift {shift:+d}, x{factor:.3f})"
             )
+        conn.executemany(
+            """
+            INSERT INTO runtime_pv_profiles
+                (household_id, source_household_id, date, shift_periods)
+            VALUES (?, ?, ?, ?)
+            """,
+            mapping_rows,
+        )
         conn.commit()
     finally:
         conn.close()

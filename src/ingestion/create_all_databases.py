@@ -260,11 +260,14 @@ def _verify_outputs() -> None:
             "ev2_at_home",
             "ev1_at_charging_station",
             "ev2_at_charging_station",
+            "ev1_status",
+            "ev2_status",
             "ev1_max_charge",
             "ev2_max_charge",
             "ev1_buy_price",
             "ev2_buy_price",
             "runtime_load_profiles",
+            "runtime_pv_profiles",
             "psrc_runtime_profiles",
         },
         ROOT_DIR / "sqlite" / "source_runtime_training.db": {
@@ -272,8 +275,8 @@ def _verify_outputs() -> None:
             "pv_gen",
             "ev1_status",
             "ev2_status",
-            "ev1_persons",
-            "ev2_persons",
+            "ev_metadata",
+            "ev_at_charging_station",
         },
     }
     for path, required_tables in databases.items():

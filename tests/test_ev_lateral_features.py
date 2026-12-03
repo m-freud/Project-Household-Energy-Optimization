@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from training.features.feature_parquets.ev.lateral import create_train_features
+from training.tuning import pv_ev_hypam_sweep
 
 
 def _create_training_database(path):
@@ -19,42 +20,45 @@ def _create_training_database(path):
                 [
                     (
                         period,
-                        int(period > 20),
+                        0 if period <= 20 else (1 if period <= 40 else 2),
                         int(30 <= period <= 40),
-                        int(period > 50),
+                        1 if period <= 50 else 2,
                     )
                     for period in range(1, 97)
                 ],
             )
+        connection.execute(
+            f'CREATE TABLE ev_at_charging_station ("period" INTEGER, {profile_columns})'
+        )
+        connection.executemany(
+            'INSERT INTO ev_at_charging_station VALUES (?, ?, ?, ?)',
+            [
+                (period, int(40 < period <= 60), 0, int(period > 50))
+                for period in range(1, 97)
+            ],
+        )
         connection.execute("""
-            CREATE TABLE ev1_persons (
-                persid TEXT PRIMARY KEY,
-                HHID TEXT NOT NULL,
-                date TEXT NOT NULL
-            )
-        """)
-        connection.execute("""
-            CREATE TABLE ev2_persons (
-                household_id INTEGER PRIMARY KEY,
-                persid TEXT NOT NULL UNIQUE,
-                HHID TEXT NOT NULL,
-                date TEXT NOT NULL
+            CREATE TABLE ev_metadata (
+                profile_id TEXT PRIMARY KEY,
+                veh_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                work_day INTEGER NOT NULL,
+                time_at_station REAL NOT NULL
             )
         """)
         metadata = [
-            (profile_id, f"veh-{profile_id}", f"2023-01-0{profile_id}")
+            (
+                profile_id,
+                f"veh-{profile_id}",
+                f"2023-01-0{profile_id}",
+                int(profile_id != "2"),
+                {"1": 5.0, "2": 0.0, "3": 11.5}[profile_id],
+            )
             for profile_id in profile_ids
         ]
         connection.executemany(
-            "INSERT INTO ev1_persons VALUES (?, ?, ?)",
+            "INSERT INTO ev_metadata VALUES (?, ?, ?, ?, ?)",
             metadata,
-        )
-        connection.executemany(
-            "INSERT INTO ev2_persons VALUES (?, ?, ?, ?)",
-            [
-                (int(profile_id), profile_id, vehicle_id, profile_date)
-                for profile_id, vehicle_id, profile_date in metadata
-            ],
         )
 
 
@@ -80,7 +84,39 @@ def test_ev_lateral_generation_writes_vehicle_day_splits(
         assert frame["profile_id"].nunique() == 1
         assert frame["veh_id"].nunique() == 1
         assert "ev_key" not in frame
+        assert "at_charging_station" in frame
+        assert "station_y1" in frame
+        assert frame["work_day"].nunique() == 1
+        assert frame["at_charging_station"].isin([0, 1]).all()
+        assert frame[[f"month_{month}" for month in range(1, 13)]].sum(axis=1).eq(1).all()
         assert frame[[f"weekday_{day}" for day in range(7)]].sum(axis=1).eq(1).all()
+        status_columns = pv_ev_hypam_sweep._get_feature_columns(frame, "ev")
+        status_rebuilt = pv_ev_hypam_sweep._build_runtime_feature_frame(
+            "ev",
+            frame,
+            status_columns,
+            split,
+        )
+        pd.testing.assert_frame_equal(
+            frame[status_columns],
+            status_rebuilt[status_columns],
+            check_dtype=False,
+        )
+        station_columns = pv_ev_hypam_sweep._get_feature_columns(
+            frame,
+            "ev_station",
+        )
+        station_rebuilt = pv_ev_hypam_sweep._build_runtime_feature_frame(
+            "ev_station",
+            frame,
+            station_columns,
+            split,
+        )
+        pd.testing.assert_frame_equal(
+            frame[station_columns],
+            station_rebuilt[station_columns],
+            check_dtype=False,
+        )
         profiles_by_split[split] = set(frame["veh_id"])
 
     assert profiles_by_split["train"].isdisjoint(profiles_by_split["test"])

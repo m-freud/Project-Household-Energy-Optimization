@@ -10,7 +10,8 @@ class EV:
             load=0.0,
             at_home=False,
             at_charging_station=False,
-            name="ev"):
+            name="ev",
+            status=None):
         self.capacity = capacity  # in kWh
         self.max_charge = max_charge  # in kW (per hour) # charge limit for device
         self.charge_slowest = max_charge  # conservative planning charge rate (home/station worst case)
@@ -20,6 +21,11 @@ class EV:
         self.load = load  # current load in kW
         self.at_home: bool = at_home  # boolean
         self.at_charging_station: bool = at_charging_station  # boolean
+        self.status: int = (
+            int(status)
+            if status is not None
+            else (0 if at_home else 2 if at_charging_station else 1)
+        )
         self.buy_price = 0.0  # current (white) power price for charging
         self.name = name
         self.default_drive_load = 0.0  # default load when driving (kW), used for prediction when no history is available

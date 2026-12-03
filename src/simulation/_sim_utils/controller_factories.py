@@ -142,6 +142,30 @@ def _load_composite_model_bank(
     return model_bank
 
 
+def _load_lateral_anchor_model_bank(
+    dataset: Literal["load", "pv"],
+    model_class: type[TXGBModel],
+) -> dict[int, TXGBModel]:
+    model_root = RuntimeConfig.ROOT_DIR / "models" / dataset
+    model_path_by_horizon = {
+        1: model_root / "lateral" / "y1" / "model.json",
+        **{
+            horizon: model_root
+            / "per_horizon_single_step"
+            / f"single_y{horizon}.json"
+            for horizon in (
+                (2, 4, 8, 16, 32, 64, 80)
+                if dataset == "load"
+                else (2, 4, 8, 16, 32, 64)
+            )
+        },
+    }
+    return {
+        horizon: _load_xgb_model(model_path, model_class)
+        for horizon, model_path in model_path_by_horizon.items()
+    }
+
+
 def _load_high_res_composite_model_bank(
     target: str,
     model_class: type[TXGBModel],
@@ -168,21 +192,22 @@ def _load_high_res_composite_model_bank(
 def build_single_step_predictor(
     model_directories_by_target: dict[str, Path],
 ) -> RecursiveMLPredictor:
+    model_root = RuntimeConfig.ROOT_DIR / "models"
     return RecursiveMLPredictor(
         base_load_model=_load_xgb_model(
-            model_directories_by_target["base_load"] / "single_step" / "single_step.json",
+            model_root / "load" / "lateral" / "y1" / "model.json",
             XGBRegressor,
         ),
         pv_gen_model=_load_xgb_model(
-            model_directories_by_target["pv_gen"] / "single_step" / "single_step.json",
+            model_root / "pv" / "lateral" / "y1" / "model.json",
             XGBRegressor,
         ),
-        ev1_status_model=_load_xgb_model(
-            model_directories_by_target["ev1_status"] / "single_step" / "single_step.json",
+        ev_status_model=_load_xgb_model(
+            model_root / "ev" / "lateral" / "y1" / "status.json",
             XGBClassifier,
         ),
-        ev2_status_model=_load_xgb_model(
-            model_directories_by_target["ev2_status"] / "single_step" / "single_step.json",
+        ev_station_model=_load_xgb_model(
+            model_root / "ev" / "lateral" / "y1" / "charging_station.json",
             XGBClassifier,
         ),
     )
@@ -250,26 +275,25 @@ def build_multi_model_predictor(
     model_directories_by_target: dict[str, Path],
     interpolation: Literal["linear", "recursive", "anchored_recursive"] = "linear",
 ) -> AnchoredMLPredictor:
+    model_root = RuntimeConfig.ROOT_DIR / "models" / "ev" / "lateral" / "y1"
     return AnchoredMLPredictor(
-        base_load_model_bank=_load_composite_model_bank(
-            "base_load",
+        base_load_model_bank=_load_lateral_anchor_model_bank(
+            "load",
             XGBRegressor,
-            model_directories_by_target,
         ),
-        pv_gen_model_bank=_load_composite_model_bank(
-            "pv_gen",
+        pv_gen_model_bank=_load_lateral_anchor_model_bank(
+            "pv",
             XGBRegressor,
-            model_directories_by_target,
         ),
-        ev1_model_bank=_load_composite_model_bank(
-            "ev1_status",
+        ev1_model_bank={},
+        ev2_model_bank={},
+        ev_status_model=_load_xgb_model(
+            model_root / "status.json",
             XGBClassifier,
-            model_directories_by_target,
         ),
-        ev2_model_bank=_load_composite_model_bank(
-            "ev2_status",
+        ev_station_model=_load_xgb_model(
+            model_root / "charging_station.json",
             XGBClassifier,
-            model_directories_by_target,
         ),
         base_load_interpolation=interpolation,
         pv_gen_interpolation=interpolation,

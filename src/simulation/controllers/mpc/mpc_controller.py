@@ -374,7 +374,17 @@ class MPCController(BaseController):
             ev1_home_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev1_home_profile], dtype=float)
             ev1_station_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev1_station_profile], dtype=float)
             ev1_availability = np.maximum(ev1_home_mask, ev1_station_mask)
-            ev1_drive_load = np.asarray(ev1_load_profile, dtype=float) * (1.0 - ev1_availability)
+            if "ev1_status" in predictions:
+                ev1_status_profile = self._prediction_series(
+                    predictions,
+                    "ev1_status",
+                    planning_horizon,
+                    default=household.ev1.status,
+                )
+                ev1_driving = np.asarray(ev1_status_profile, dtype=int) == 1
+            else:
+                ev1_driving = 1.0 - ev1_availability
+            ev1_drive_load = np.asarray(ev1_load_profile, dtype=float) * ev1_driving
             ev1_station_price = np.asarray(ev1_buy_price_profile, dtype=float) * ev1_station_mask
             ev1_profile_max_charge = np.asarray(ev1_max_charge_profile, dtype=float)
             ev1_device_max_charge = float(self.ev1_control_bounds[1])
@@ -399,7 +409,17 @@ class MPCController(BaseController):
             ev2_home_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev2_home_profile], dtype=float)
             ev2_station_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev2_station_profile], dtype=float)
             ev2_availability = np.maximum(ev2_home_mask, ev2_station_mask)
-            ev2_drive_load = np.asarray(ev2_load_profile, dtype=float) * (1.0 - ev2_availability)
+            if "ev2_status" in predictions:
+                ev2_status_profile = self._prediction_series(
+                    predictions,
+                    "ev2_status",
+                    planning_horizon,
+                    default=household.ev2.status,
+                )
+                ev2_driving = np.asarray(ev2_status_profile, dtype=int) == 1
+            else:
+                ev2_driving = 1.0 - ev2_availability
+            ev2_drive_load = np.asarray(ev2_load_profile, dtype=float) * ev2_driving
             ev2_station_price = np.asarray(ev2_buy_price_profile, dtype=float) * ev2_station_mask
             ev2_profile_max_charge = np.asarray(ev2_max_charge_profile, dtype=float)
             ev2_device_max_charge = float(self.ev2_control_bounds[1])

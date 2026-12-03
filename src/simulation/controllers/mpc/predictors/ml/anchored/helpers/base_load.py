@@ -29,6 +29,7 @@ def predict_base_load(
             current_base_load=value,
             base_load_history=feature_history,
             required_features=model_features,
+            profile_date=household.base_load_profile_date,
         )
 
     def try_bypass(

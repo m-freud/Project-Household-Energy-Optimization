@@ -329,6 +329,22 @@ def _add_ev_status_features_channel_neutral(
     )
 
 
+def _add_ev_station_sequence_features(
+    feature_df: pd.DataFrame,
+    group_cols: tuple[str, ...] = ("profile_id",),
+) -> pd.DataFrame:
+    return _add_lag_features(
+        feature_df,
+        source_column="at_charging_station",
+        group_cols=group_cols,
+        lags=(1, 2, 4, 8),
+        pad_value=-1,
+        add_pad_flags=True,
+        output_prefix="station_lag",
+        dtype=int,
+    )
+
+
 def _add_ev_status_features(
     feature_df: pd.DataFrame,
     group_cols: tuple[str, ...] = ("household_id",),

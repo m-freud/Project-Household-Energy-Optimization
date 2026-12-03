@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from training.features.ev_status_features import (  # noqa: E402
     _add_ev_status_features_channel_neutral,
+    _add_ev_station_sequence_features,
 )
 from training.features.feature_parquets._calendar_features import (  # noqa: E402
     _add_calendar_features,
@@ -40,6 +41,17 @@ def _get_profile_ids(connection: sqlite3.Connection) -> list[str]:
     }
     if set(profile_ids) != ev2_profile_ids:
         raise ValueError("EV1 and EV2 status tables contain different vehicle-day profiles")
+    station_profile_ids = {
+        row[1]
+        for row in connection.execute(
+            'PRAGMA table_info("ev_at_charging_station")'
+        ).fetchall()
+        if row[1] != "period"
+    }
+    if set(profile_ids) != station_profile_ids:
+        raise ValueError(
+            "EV status and charging-station tables contain different vehicle-day profiles"
+        )
     invalid_ids = [profile_id for profile_id in profile_ids if not re.fullmatch(r"\d+", profile_id)]
     if invalid_ids:
         raise ValueError(f"Unexpected EV profile identifiers: {invalid_ids}")
@@ -51,24 +63,18 @@ def _get_profile_ids(connection: sqlite3.Connection) -> list[str]:
 def _get_profile_metadata(
     connection: sqlite3.Connection,
     profile_ids: list[str],
-) -> dict[str, dict[str, str]]:
+) -> dict[str, dict[str, str | int]]:
     rows = connection.execute("""
-        SELECT ev1.persid, ev1.HHID, ev1.date, ev2.HHID, ev2.date
-        FROM ev1_persons AS ev1
-        LEFT JOIN ev2_persons AS ev2 ON ev2.persid = ev1.persid
-        ORDER BY ev1.persid
+        SELECT profile_id, veh_id, date, work_day
+        FROM ev_metadata
+        ORDER BY CAST(profile_id AS INTEGER)
     """).fetchall()
-    metadata: dict[str, dict[str, str]] = {}
-    for profile_id, ev1_vehicle_id, ev1_date, ev2_vehicle_id, ev2_date in rows:
-        if ev2_vehicle_id is None:
-            raise ValueError(f"Missing EV2 metadata for profile {profile_id}")
-        if (ev1_vehicle_id, ev1_date) != (ev2_vehicle_id, ev2_date):
-            raise ValueError(
-                f"EV1 and EV2 metadata differ for profile {profile_id}"
-            )
+    metadata: dict[str, dict[str, str | int]] = {}
+    for profile_id, vehicle_id, profile_date, work_day in rows:
         metadata[str(profile_id)] = {
-            "veh_id": str(ev1_vehicle_id),
-            "date": str(ev1_date),
+            "veh_id": str(vehicle_id),
+            "date": str(profile_date),
+            "work_day": int(work_day),
         }
 
     missing = sorted(set(profile_ids) - metadata.keys())
@@ -86,17 +92,38 @@ def _get_profile_metadata(
 def _read_profiles(
     connection: sqlite3.Connection,
     profile_ids: list[str],
+    table_name: str,
+    value_name: str,
 ) -> pd.DataFrame:
     selected_profiles = ", ".join(f'"{profile_id}"' for profile_id in profile_ids)
-    query = f"SELECT period, {selected_profiles} FROM ev1_status ORDER BY period"
+    query = f'SELECT period, {selected_profiles} FROM "{table_name}" ORDER BY period'
     profiles = pd.read_sql_query(query, connection)
     if profiles["period"].tolist() != list(range(1, PERIODS_PER_DAY + 1)):
-        raise ValueError(f"Expected EV periods 1-{PERIODS_PER_DAY}")
+        raise ValueError(
+            f"Expected {value_name} periods 1-{PERIODS_PER_DAY}"
+        )
     if profiles[profile_ids].isna().any().any():
-        raise ValueError("Selected EV profiles contain missing statuses")
-    statuses = set(pd.unique(profiles[profile_ids].to_numpy().ravel()))
-    if not statuses.issubset({0, 1, 2}):
-        raise ValueError(f"Unexpected EV status values: {sorted(statuses)}")
+        raise ValueError(f"Selected EV profiles contain missing {value_name} values")
+    values = set(pd.unique(profiles[profile_ids].to_numpy().ravel()))
+    allowed_values = {0, 1, 2} if value_name == "status" else {0, 1}
+    if not values.issubset(allowed_values):
+        raise ValueError(f"Unexpected {value_name} values: {sorted(values)}")
+    return profiles
+
+
+def _read_station_profiles(
+    connection: sqlite3.Connection,
+    profile_ids: list[str],
+) -> pd.DataFrame:
+    profiles = _read_profiles(
+        connection,
+        profile_ids,
+        "ev_at_charging_station",
+        "charging-station",
+    )
+    values = set(pd.unique(profiles[profile_ids].to_numpy().ravel()))
+    if not values.issubset({0, 1}):
+        raise ValueError(f"Unexpected charging-station values: {sorted(values)}")
     return profiles
 
 
@@ -210,11 +237,13 @@ def _split_profiles_by_vehicle(
 
 def _make_profile_features(
     profiles: pd.DataFrame,
+    station_profiles: pd.DataFrame,
     profile_column: str,
-    metadata: dict[str, str],
+    metadata: dict[str, str | int],
 ) -> pd.DataFrame:
-    vehicle_id = metadata["veh_id"]
-    profile_date = metadata["date"]
+    vehicle_id = str(metadata["veh_id"])
+    profile_date = str(metadata["date"])
+    work_day = int(metadata["work_day"])
     profile_id = f"{vehicle_id}-{profile_date}"
     feature_df = pd.DataFrame(
         {
@@ -224,6 +253,8 @@ def _make_profile_features(
             "date": profile_date,
             "timestep": profiles["period"].astype(int),
             "status": profiles[profile_column].astype(int),
+            "work_day": work_day,
+            "at_charging_station": station_profiles[profile_column].astype(int),
         }
     )
     feature_df = _add_ev_status_features_channel_neutral(
@@ -232,11 +263,22 @@ def _make_profile_features(
         target_fill_value=-1,
     )
     feature_df = _add_calendar_features(feature_df, profile_date)
+    feature_df = _add_ev_station_sequence_features(
+        feature_df,
+        group_cols=("profile_id",),
+    )
     grouped_status = feature_df.groupby("profile_id")["status"]
     target_features = {
         f"y{offset}": grouped_status.shift(-offset).fillna(-1).astype(int)
         for offset in TARGET_OFFSETS
     }
+    grouped_station = feature_df.groupby("profile_id")["at_charging_station"]
+    target_features.update(
+        {
+            f"station_y{offset}": grouped_station.shift(-offset).fillna(-1).astype(int)
+            for offset in TARGET_OFFSETS
+        }
+    )
     feature_df = pd.concat(
         [feature_df, pd.DataFrame(target_features, index=feature_df.index)],
         axis=1,
@@ -275,7 +317,13 @@ def create_train_features() -> None:
         profile_ids = _get_profile_ids(connection)
         metadata = _get_profile_metadata(connection, profile_ids)
         _validate_channel_equivalence(connection, profile_ids)
-        profiles = _read_profiles(connection, profile_ids)
+        profiles = _read_profiles(
+            connection,
+            profile_ids,
+            "ev1_status",
+            "status",
+        )
+        station_profiles = _read_station_profiles(connection, profile_ids)
 
     selected_profiles = random.Random(RANDOM_SEED).sample(
         profile_ids,
@@ -298,6 +346,7 @@ def create_train_features() -> None:
         profile_features = [
             _make_profile_features(
                 profiles,
+                station_profiles,
                 profile_id,
                 metadata[profile_id],
             )

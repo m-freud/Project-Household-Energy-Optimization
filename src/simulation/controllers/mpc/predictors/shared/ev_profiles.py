@@ -43,11 +43,22 @@ def predict_ev_load(
         raise ValueError(f"EV status predictions {len(ev_status['ev1_at_home'])} are shorter than the requested horizon: {horizon}")
 
     for i in range(horizon):
-        ev1_available = max(ev_status["ev1_at_home"][i], ev_status["ev1_at_charging_station"][i])
-        ev2_available = max(ev_status["ev2_at_home"][i], ev_status["ev2_at_charging_station"][i])
-
-        ev1_driving = 1.0 - ev1_available
-        ev2_driving = 1.0 - ev2_available
+        if "ev1_status" in ev_status:
+            ev1_driving = float(ev_status["ev1_status"][i] == 1)
+        else:
+            ev1_available = max(
+                ev_status["ev1_at_home"][i],
+                ev_status["ev1_at_charging_station"][i],
+            )
+            ev1_driving = 1.0 - ev1_available
+        if "ev2_status" in ev_status:
+            ev2_driving = float(ev_status["ev2_status"][i] == 1)
+        else:
+            ev2_available = max(
+                ev_status["ev2_at_home"][i],
+                ev_status["ev2_at_charging_station"][i],
+            )
+            ev2_driving = 1.0 - ev2_available
 
         ev1_load_pred.append(ev1_avg_drive_load * ev1_driving)
         ev2_load_pred.append(ev2_avg_drive_load * ev2_driving)

@@ -12,6 +12,8 @@ from xgboost import XGBClassifier, XGBRegressor
 
 from src.runtime_config import RuntimeConfig
 from src.simulation.controllers.mpc.predictors.ml.shared_helpers._ev_status import (
+    _build_ev_channel_neutral_features,
+    _build_ev_station_features,
     _build_ev_status_features,
     _try_bypass as _ev_try_bypass,
 )
@@ -20,6 +22,7 @@ from src.simulation.controllers.mpc.predictors.ml.shared_helpers._pv_gen import 
     _try_bypass as _pv_try_bypass,
 )
 from training.tuning.pred_hypam_sweep import (
+    DIRECT_GRID_1,
     DIRECT_HORIZONS,
     FORECAST_START_TIMESTEPS,
     LOAD_GRID_1,
@@ -34,6 +37,7 @@ OUTPUT_ROOT = Path(__file__).resolve().parent
 PV_FILENAME_PATTERN = "de_pv_features_*.parquet"
 EV_FILENAME_PATTERNS = {
     "ev": "ev_status_features_*.parquet",
+    "ev_station": "ev_status_features_*.parquet",
     "ev1": "ev1_status_features_*.parquet",
     "ev2": "ev2_status_features_*.parquet",
 }
@@ -45,8 +49,9 @@ IDENTIFIER_COLUMNS = {
     "phase",
     "next_state",
     "next_value",
+    "time_at_station",
 }
-TARGET_PATTERN = re.compile(r"y\d+")
+TARGET_PATTERN = re.compile(r"(?:y|station_y)\d+")
 EV_CLASSES = (0, 1, 2)
 BASE_MODEL_PARAMS: dict[str, Any] = {
     "random_state": 42,
@@ -55,8 +60,8 @@ BASE_MODEL_PARAMS: dict[str, Any] = {
 
 
 def _validate_target(target: str, horizon: int | None = None) -> None:
-    if target not in {"pv", "ev", "ev1", "ev2"}:
-        raise ValueError(f"Unsupported target '{target}'; expected pv or ev")
+    if target not in {"pv", "ev", "ev_station", "ev1", "ev2"}:
+        raise ValueError(f"Unsupported target '{target}'; expected pv, ev, or ev_station")
     if horizon is not None and (target != "pv" or horizon not in DIRECT_HORIZONS):
         raise ValueError(
             "Direct horizons are supported only for PV and must be one of "
@@ -71,7 +76,15 @@ def _validate_target(target: str, horizon: int | None = None) -> None:
 
 def _target_column(target: str, horizon: int | None = None) -> str:
     if target == "pv":
-        return "next_value" if horizon is None else f"y{horizon}"
+        return "y1" if horizon is None else f"y{horizon}"
+    if target == "ev":
+        if horizon is not None:
+            raise ValueError("EV sweeps support single-step prediction only")
+        return "y1"
+    if target == "ev_station":
+        if horizon is not None:
+            raise ValueError("Charging-station sweeps support single-step prediction only")
+        return "station_y1"
     if horizon is not None:
         raise ValueError("EV sweeps support single-step prediction only")
     return "next_state"
@@ -81,11 +94,9 @@ def _read_split(target: str, split: str) -> pd.DataFrame:
     _validate_target(target)
     if split not in {"train", "validation", "test"}:
         raise ValueError(f"Unsupported data split '{split}'")
-    pattern = (
-        PV_FILENAME_PATTERN if target == "pv" else EV_FILENAME_PATTERNS[target]
-    )
-    split_dir = FEATURE_ROOT / target
-    if target in {"pv", "ev"}:
+    pattern = PV_FILENAME_PATTERN if target == "pv" else EV_FILENAME_PATTERNS[target]
+    split_dir = FEATURE_ROOT / ("ev" if target == "ev_station" else target)
+    if target in {"pv", "ev", "ev_station"}:
         split_dir /= "lateral"
     split_dir /= split
     parquet_paths = sorted(split_dir.glob(pattern))
@@ -116,6 +127,13 @@ def _get_feature_columns(frame: pd.DataFrame, target: str) -> list[str]:
         for column in frame.select_dtypes(include="number").columns
         if column not in excluded_columns
     ]
+    if target == "ev":
+        numeric_columns = [
+            column
+            for column in numeric_columns
+            if column != "at_charging_station"
+            and not column.startswith("station_lag_")
+        ]
     if not numeric_columns:
         raise ValueError(f"No numeric model features found for {target}")
     return numeric_columns
@@ -139,6 +157,10 @@ def _get_valid_data(
         raise ValueError(f"{split} data is missing columns: {missing_columns}")
 
     valid_rows = frame[target_column].ne(-1)
+    if target == "ev_station":
+        if "work_day" not in frame.columns:
+            raise ValueError(f"{split} data is missing 'work_day' for station targets")
+        valid_rows &= frame["work_day"].eq(1)
     if forecast_starts_only:
         horizon_match = re.fullmatch(r"y(\d+)", target_column)
         starts = (
@@ -164,7 +186,8 @@ def _get_valid_data(
         )
     if target != "pv":
         labels = set(valid_frame[target_column].unique().tolist())
-        if not labels.issubset(EV_CLASSES):
+        allowed_labels = {0, 1} if target == "ev_station" else set(EV_CLASSES)
+        if not labels.issubset(allowed_labels):
             raise ValueError(f"Unexpected EV labels in {split}: {sorted(labels)}")
     return valid_frame[feature_columns], valid_frame[target_column]
 
@@ -174,6 +197,13 @@ def _make_model(target: str, params: dict[str, Any]) -> XGBRegressor | XGBClassi
         return XGBRegressor(
             **BASE_MODEL_PARAMS,
             objective="reg:squarederror",
+            **params,
+        )
+    if target == "ev_station":
+        return XGBClassifier(
+            **BASE_MODEL_PARAMS,
+            objective="binary:logistic",
+            eval_metric="logloss",
             **params,
         )
     return XGBClassifier(
@@ -192,7 +222,11 @@ def _profile_rmse(frame: pd.DataFrame) -> float:
     return float(profile_scores.mean())
 
 
-def _classification_metrics(actual: list[int], predicted: list[int]) -> dict[str, float]:
+def _classification_metrics(
+    actual: list[int],
+    predicted: list[int],
+    labels: tuple[int, ...] = EV_CLASSES,
+) -> dict[str, float]:
     present_labels = set(actual)
     recalls = [
         sum(
@@ -200,12 +234,12 @@ def _classification_metrics(actual: list[int], predicted: list[int]) -> dict[str
             for target, estimate in zip(actual, predicted)
         )
         / sum(target == label for target in actual)
-        for label in EV_CLASSES
+        for label in labels
         if label in present_labels
     ]
     return {
         "macro_f1": float(
-            f1_score(actual, predicted, labels=EV_CLASSES, average="macro", zero_division=0)
+            f1_score(actual, predicted, labels=labels, average="macro", zero_division=0)
         ),
         "accuracy": float(accuracy_score(actual, predicted)),
         "balanced_accuracy": float(np.mean(recalls)),
@@ -219,7 +253,7 @@ def _score_one_step(
     target: str,
     split: str,
 ) -> tuple[dict[str, float], pd.DataFrame]:
-    target_column = "y1"
+    target_column = _target_column(target)
     features, actual = _get_valid_data(
         frame,
         feature_columns,
@@ -245,6 +279,7 @@ def _score_one_step(
         metrics = _classification_metrics(
             errors["actual"].astype(int).tolist(),
             errors["predicted"].astype(int).tolist(),
+            labels=(0, 1) if target == "ev_station" else EV_CLASSES,
         )
     return metrics, errors.reset_index(drop=True)
 
@@ -264,14 +299,33 @@ def _runtime_features(
             daylight_start=int(daylight_window["earliest_start"]),
             daylight_end=int(daylight_window["latest_end"]),
             required_features=feature_columns,
+            profile_date=state.get("date"),
+        )
+
+    ev_status_data = {
+        "timestep": timestep,
+        "status": int(state["current"]),
+        "status_history": state["history"],
+        "profile_date": state.get("date"),
+        "work_day": state.get("work_day"),
+        "at_charging_station": int(state.get("station_current", 0)),
+        "station_history": state.get("station_history", []),
+    }
+    if target == "ev":
+        return _build_ev_channel_neutral_features(
+            ev_status_data,
+            required_features=feature_columns,
+        )
+    if target == "ev_station":
+        return _build_ev_station_features(
+            ev_status_data,
+            required_features=feature_columns,
         )
 
     windows = RuntimeConfig.EV_COMMUTE_WINDOWS_ALLOWED[target]
     return _build_ev_status_features(
         {
-            "timestep": timestep,
-            "status": int(state["current"]),
-            "status_history": state["history"],
+            **ev_status_data,
             "start1_earliest": int(windows[0]["earliest_start"]),
             "end1_latest": int(windows[0]["latest_end"]),
             "start2_earliest": int(windows[1]["earliest_start"]),
@@ -286,6 +340,8 @@ def _runtime_features(
 def _runtime_bypass(target: str, state: dict[str, Any], timestep: int) -> int | float | None:
     if target == "pv":
         return _pv_try_bypass(timestep)
+    if target in {"ev", "ev_station"}:
+        return None
     windows = RuntimeConfig.EV_COMMUTE_WINDOWS_ALLOWED[target]
     return _ev_try_bypass(
         current_time=timestep,
@@ -303,6 +359,12 @@ def _build_runtime_feature_frame(
 ) -> pd.DataFrame:
     value_column = "pv_gen" if target == "pv" else "status"
     required_columns = {"profile_id", "timestep", value_column}
+    if target == "pv":
+        required_columns.add("date")
+    if target in {"ev", "ev_station"}:
+        required_columns.update({"date", "work_day"})
+    if target == "ev_station":
+        required_columns.add("at_charging_station")
     missing_columns = sorted(required_columns - set(frame.columns))
     if missing_columns:
         raise ValueError(f"{split} data is missing columns: {missing_columns}")
@@ -321,12 +383,21 @@ def _build_runtime_feature_frame(
 
         feature_rows = []
         for index, value in enumerate(actual):
-            state = {
+            state: dict[str, Any] = {
                 "current": value.item(),
                 "history": actual[:index].astype(int).tolist()
                 if target != "pv"
                 else actual[:index].astype(float).tolist(),
             }
+            if target == "pv":
+                state["date"] = str(profile["date"].iloc[0])
+            if target in {"ev", "ev_station"}:
+                state["date"] = str(profile["date"].iloc[0])
+                state["work_day"] = int(profile["work_day"].iloc[0])
+            if target == "ev_station":
+                station_values = profile["at_charging_station"].to_numpy(dtype=int)
+                state["station_current"] = int(station_values[index])
+                state["station_history"] = station_values[:index].tolist()
             built_features = _runtime_features(
                 target,
                 state,
@@ -366,6 +437,8 @@ def _score_recursive_single_step(
     }
     if target == "pv":
         required_columns.add("date")
+    elif target == "ev":
+        required_columns.update({"date", "work_day"})
     missing_columns = sorted(required_columns - set(frame.columns))
     if missing_columns:
         raise ValueError(f"{split} data is missing profile columns: {missing_columns}")
@@ -386,6 +459,9 @@ def _score_recursive_single_step(
         static_context: dict[str, Any] = {}
         if target == "pv":
             static_context["date"] = profile["date"].iloc[0]
+        elif target == "ev":
+            static_context["date"] = profile["date"].iloc[0]
+            static_context["work_day"] = int(profile["work_day"].iloc[0])
         for start_timestep in FORECAST_START_TIMESTEPS:
             states.append(
                 {
@@ -663,7 +739,7 @@ def _sweep_single_step(
     output_dir.mkdir(parents=True, exist_ok=True)
     results.to_csv(output_dir / "grid_results.csv", index=False)
     with (output_dir / "grid.json").open("w", encoding="utf-8") as file:
-        json.dump(LOAD_GRID_1, file, indent=2)
+        json.dump(selected_grid, file, indent=2)
     best = results.iloc[0]
     best_params = {
         key: type(selected_grid[key][0])(best[key]) for key in selected_grid
@@ -747,8 +823,12 @@ def _evaluate_single_step_test(target: str) -> dict[str, Any]:
     return result
 
 
-def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
+def _sweep_direct_pv(
+    horizon: int,
+    grid: dict[str, list[Any]] | None = None,
+) -> pd.DataFrame:
     _validate_target("pv", horizon)
+    selected_grid = DIRECT_GRID_1 if grid is None else grid
     target_column = f"y{horizon}"
     training = _read_split("pv", "train")
     feature_columns = _get_feature_columns(training, "pv")
@@ -771,7 +851,8 @@ def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
 
     rows = []
     best_errors = None
-    for index, params in enumerate(build_param_grid(LOAD_GRID_1), 1):
+    param_configs = build_param_grid(selected_grid)
+    for index, params in enumerate(param_configs, 1):
         model = _make_model("pv", params)
         model.fit(x_train, y_train)
         metrics, starts, errors = _score_direct_pv(
@@ -792,7 +873,7 @@ def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
         if best_errors is None or metrics["direct_rmse"] < best_errors[0]:
             best_errors = (metrics["direct_rmse"], errors)
         print(
-            f"[{index}/60] target=pv horizon={horizon} params={params} "
+            f"[{index}/{len(param_configs)}] target=pv horizon={horizon} params={params} "
             f"direct_rmse={metrics['direct_rmse']:.6f}"
         )
 
@@ -808,7 +889,7 @@ def _sweep_direct_pv(horizon: int) -> pd.DataFrame:
     best = results.iloc[0]
     best_params = {
         key: best[key].item() if hasattr(best[key], "item") else best[key]
-        for key in LOAD_GRID_1
+        for key in selected_grid
     }
     if best_errors is None:
         raise RuntimeError(f"No validation results were produced for PV t+{horizon}")

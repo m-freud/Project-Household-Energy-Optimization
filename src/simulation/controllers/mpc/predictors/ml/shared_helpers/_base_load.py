@@ -1,7 +1,10 @@
 import numpy as np
 from collections.abc import Collection
 
-from src.simulation.controllers.mpc.predictors.ml.shared_helpers._misc import encode_time_cyclic
+from src.simulation.controllers.mpc.predictors.ml.shared_helpers._misc import (
+    encode_calendar_date,
+    encode_time_cyclic,
+)
 
 # how far back we look; deeper lags/ma/std are mostly pad early in a run since
 # household.history starts empty at start_time (see model_config.py notes)
@@ -18,6 +21,7 @@ def _build_base_load_features(
     base_load_history: list[float], # dict is converted to list for calculations
     round_values: bool = False,
     required_features: Collection[str] | None = None,
+    profile_date: str | None = None,
 ) -> dict:
     requested = set(required_features) if required_features is not None else None
 
@@ -82,6 +86,18 @@ def _build_base_load_features(
             features["time_sin"] = time_sin
         if needs("time_cos"):
             features["time_cos"] = time_cos
+    calendar_features = {
+        *(f"weekday_{day}" for day in range(7)),
+        *(f"month_{month}" for month in range(1, 13)),
+    }
+    if (requested is not None and requested & calendar_features) or (
+        requested is None and profile_date is not None
+    ):
+        if profile_date is None:
+            raise ValueError("profile_date is required for calendar model features")
+        for name, value in encode_calendar_date(profile_date).items():
+            if needs(name):
+                features[name] = value
 
     for step in needed_lags:
         if needs(f"base_load_lag_{step}"):

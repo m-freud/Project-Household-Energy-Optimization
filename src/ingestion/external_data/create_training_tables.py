@@ -15,6 +15,7 @@ PSRC_TRAINING_SEED = 42
 PV_EXCLUDED_PLAYER = "residential3"
 PV_BEFORE_YEAR = 2018
 PV_FACTOR = 0.8
+PERIOD_HOURS = 0.25
 
 
 def create_load_table(conn: sqlite3.Connection) -> None:
@@ -206,7 +207,8 @@ def create_psrc_ev_status_tables(conn: sqlite3.Connection) -> None:
         selected_days.sort()
 
         profile_statuses: dict[str, list[int]] = {}
-        profile_metadata: list[tuple[str, str, str]] = []
+        profile_stations: dict[str, list[int]] = {}
+        profile_metadata: list[tuple[str, str, str, int, float]] = []
         for profile_number, (veh_id, date) in enumerate(selected_days, start=1):
             profile_id = str(profile_number)
             rows = conn.execute(
@@ -223,16 +225,72 @@ def create_psrc_ev_status_tables(conn: sqlite3.Connection) -> None:
                     f"PSRC {veh_id} {date}: expected 96 status periods for training"
                 )
             profile_statuses[profile_id] = [int(row[1]) for row in rows]
-            profile_metadata.append((profile_id, veh_id, date))
+            metadata = conn.execute(
+                """
+                SELECT work_day, timesteps_at_station
+                FROM psrc.ev_metadata
+                WHERE veh_id = ? AND date = ?
+                """,
+                (veh_id, date),
+            ).fetchone()
+            if metadata is None:
+                raise ValueError(f"PSRC metadata missing for {veh_id} {date}")
+            work_day, timesteps_at_station = int(metadata[0]), int(metadata[1])
+            if work_day not in (0, 1):
+                raise ValueError(f"PSRC {veh_id} {date}: invalid work_day flag")
+
+            station_rows = conn.execute(
+                """
+                SELECT period, at_charging_station
+                FROM psrc.ev_at_charging_station
+                WHERE veh_id = ? AND date = ?
+                ORDER BY period
+                """,
+                (veh_id, date),
+            ).fetchall()
+            if work_day:
+                if [row[0] for row in station_rows] != list(range(1, 97)):
+                    raise ValueError(
+                        f"PSRC work-day {veh_id} {date}: expected 96 charging-station periods"
+                    )
+                station = [int(row[1]) for row in station_rows]
+            else:
+                if station_rows:
+                    raise ValueError(
+                        f"PSRC non-work-day {veh_id} {date} has charging-station rows"
+                    )
+                station = [0] * 96
+            if any(value not in (0, 1) for value in station):
+                raise ValueError(f"PSRC {veh_id} {date}: invalid charging-station flag")
+            if any(flag and status != 2 for flag, status in zip(station, profile_statuses[profile_id])):
+                raise ValueError(
+                    f"PSRC {veh_id} {date}: charging station is marked while not parked"
+                )
+            if sum(station) != timesteps_at_station:
+                raise ValueError(
+                    f"PSRC {veh_id} {date}: station flags do not match metadata duration"
+                )
+            profile_stations[profile_id] = station
+            profile_metadata.append(
+                (
+                    profile_id,
+                    veh_id,
+                    date,
+                    work_day,
+                    timesteps_at_station * PERIOD_HOURS,
+                )
+            )
 
         profile_columns = [str(i) for i in range(1, len(selected_days) + 1)]
-        column_definitions = ", ".join(
-            f'"{profile_id}" INTEGER' for profile_id in profile_columns
-        )
-
-        for ev_num in (1, 2):
-            table_name = f"ev{ev_num}_status"
+        for table_name, profiles in (
+            ("ev1_status", profile_statuses),
+            ("ev2_status", profile_statuses),
+            ("ev_at_charging_station", profile_stations),
+        ):
             conn.execute(f'DROP TABLE IF EXISTS main."{table_name}"')
+            column_definitions = ", ".join(
+                f'"{profile_id}" INTEGER' for profile_id in profile_columns
+            )
             conn.execute(
                 f'CREATE TABLE main."{table_name}" '
                 f'("period" INTEGER PRIMARY KEY, {column_definitions})'
@@ -252,47 +310,31 @@ def create_psrc_ev_status_tables(conn: sqlite3.Connection) -> None:
                     'WHERE "period" = ?',
                     [
                         (
-                            *(
-                                profile_statuses[profile_id][period - 1]
-                                for profile_id in profile_chunk
-                            ),
+                            *(profiles[profile_id][period - 1] for profile_id in profile_chunk),
                             period,
                         )
                         for period in range(1, 97)
                     ],
                 )
 
-        conn.execute("DROP TABLE IF EXISTS main.ev1_persons")
+        conn.execute("DROP TABLE IF EXISTS main.ev_metadata")
         conn.execute("""
-            CREATE TABLE main.ev1_persons (
-                persid TEXT PRIMARY KEY,
-                HHID TEXT NOT NULL,
-                date TEXT NOT NULL
-            )
-        """)
-        conn.executemany(
-            "INSERT INTO main.ev1_persons (persid, HHID, date) VALUES (?, ?, ?)",
-            profile_metadata,
-        )
-
-        conn.execute("DROP TABLE IF EXISTS main.ev2_persons")
-        conn.execute("""
-            CREATE TABLE main.ev2_persons (
-                household_id INTEGER PRIMARY KEY,
-                persid TEXT NOT NULL UNIQUE,
-                HHID TEXT NOT NULL,
-                date TEXT NOT NULL
+            CREATE TABLE main.ev_metadata (
+                profile_id TEXT PRIMARY KEY,
+                veh_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                work_day INTEGER NOT NULL CHECK (work_day IN (0, 1)),
+                time_at_station REAL NOT NULL,
+                UNIQUE (veh_id, date)
             )
         """)
         conn.executemany(
             """
-            INSERT INTO main.ev2_persons (household_id, persid, HHID, date)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO main.ev_metadata
+                (profile_id, veh_id, date, work_day, time_at_station)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            [
-                (int(profile_id), profile_id, veh_id, date)
-                for profile_id, veh_id, date in profile_metadata
-            ],
+            profile_metadata,
         )
         conn.commit()
         print(

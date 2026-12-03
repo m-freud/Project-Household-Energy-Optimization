@@ -144,6 +144,8 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
             CREATE TABLE ev_metadata (
                 veh_id TEXT NOT NULL,
                 date TEXT NOT NULL,
+                work_day INTEGER NOT NULL,
+                timesteps_at_station INTEGER NOT NULL,
                 PRIMARY KEY (veh_id, date)
             )
         """)
@@ -155,13 +157,26 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
                 status INTEGER NOT NULL
             )
         """)
+        connection.execute("""
+            CREATE TABLE ev_at_charging_station (
+                veh_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                period INTEGER NOT NULL,
+                at_charging_station INTEGER NOT NULL
+            )
+        """)
         for vehicle_number in range(5):
             vehicle_id = f"vehicle_{vehicle_number}"
             for day_number in range(3):
                 day = f"2020-01-{day_number + 1:02}"
+                work_day = int(day_number % 2 == 0)
                 connection.execute(
-                    "INSERT INTO ev_metadata (veh_id, date) VALUES (?, ?)",
-                    (vehicle_id, day),
+                    """
+                    INSERT INTO ev_metadata
+                        (veh_id, date, work_day, timesteps_at_station)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (vehicle_id, day, work_day, 32 if work_day else 0),
                 )
                 connection.executemany(
                     "INSERT INTO ev_status (veh_id, date, period, status) "
@@ -171,6 +186,18 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
                         for period in range(1, 97)
                     ],
                 )
+                if work_day:
+                    connection.executemany(
+                        """
+                        INSERT INTO ev_at_charging_station
+                            (veh_id, date, period, at_charging_station)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        [
+                            (vehicle_id, day, period, int(period % 3 == 2))
+                            for period in range(1, 97)
+                        ],
+                    )
 
     with sqlite3.connect(runtime_path) as connection:
         connection.execute("""
@@ -201,18 +228,38 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
             if row[1] != "period"
         ]
         assert profile_columns == ["1", "2", "3", "4", "5"]
-        ev1_vehicles = {
-            row[0] for row in connection.execute("SELECT DISTINCT HHID FROM ev1_persons")
+        training_vehicles = {
+            row[0] for row in connection.execute("SELECT DISTINCT veh_id FROM ev_metadata")
         }
-        ev2_vehicles = {
-            row[0] for row in connection.execute("SELECT DISTINCT HHID FROM ev2_persons")
-        }
-        assert ev1_vehicles == ev2_vehicles == {
+        assert training_vehicles == {
             "vehicle_1",
             "vehicle_2",
             "vehicle_3",
             "vehicle_4",
         }
-        assert "vehicle_0" not in ev1_vehicles
+        assert "vehicle_0" not in training_vehicles
         assert connection.execute("SELECT COUNT(*) FROM ev1_status").fetchone()[0] == 96
         assert connection.execute("SELECT COUNT(*) FROM ev2_status").fetchone()[0] == 96
+        assert connection.execute(
+            "SELECT COUNT(*) FROM ev_at_charging_station"
+        ).fetchone()[0] == 96
+        metadata = connection.execute(
+            "SELECT work_day, time_at_station FROM ev_metadata"
+        ).fetchall()
+        assert all(
+            time_at_station == (8.0 if work_day else 0.0)
+            for work_day, time_at_station in metadata
+        )
+        assert connection.execute(
+            "SELECT COUNT(*) FROM ev_metadata WHERE work_day = 0"
+        ).fetchone()[0] > 0
+        station_table_columns = {
+            row[1] for row in connection.execute('PRAGMA table_info("ev_at_charging_station")')
+        }
+        assert "period" in station_table_columns
+        assert not {"ev1_persons", "ev2_persons"} & {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }

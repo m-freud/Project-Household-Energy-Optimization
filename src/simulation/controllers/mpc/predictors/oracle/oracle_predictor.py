@@ -17,14 +17,17 @@ class OraclePredictor(BasePredictor):
         start = max(0, min(len(profiles.get("ev1_at_home", [])), household.current_timestep - 1))
 
         predictions = {
+            "ev1_status": profiles.get("ev1_status", [])[start:start + horizon],
             "ev1_at_home": profiles.get("ev1_at_home", [])[start:start + horizon], # len 96
             "ev1_at_charging_station": profiles.get("ev1_at_charging_station", [])[start:start + horizon],
+            "ev2_status": profiles.get("ev2_status", [])[start:start + horizon],
             "ev2_at_home": profiles.get("ev2_at_home", [])[start:start + horizon],
             "ev2_at_charging_station": profiles.get("ev2_at_charging_station", [])[start:start + horizon],
         }
 
         if ev_key in ["ev1", "ev2"]:
             predictions = {
+                f"{ev_key}_status": predictions[f"{ev_key}_status"],
                 f"{ev_key}_at_home": predictions[f"{ev_key}_at_home"],
                 f"{ev_key}_at_charging_station": predictions[f"{ev_key}_at_charging_station"],
             }
@@ -59,6 +62,8 @@ class OraclePredictor(BasePredictor):
             "pv_gen": profiles.get("pv_gen", []),
             "ev1_load": profiles.get("ev1_load", []),
             "ev2_load": profiles.get("ev2_load", []),
+            "ev1_status": profiles.get("ev1_status", []),
+            "ev2_status": profiles.get("ev2_status", []),
             "ev1_at_home": profiles.get("ev1_at_home", []),
             "ev1_at_charging_station": profiles.get("ev1_at_charging_station", []),
             "ev2_at_home": profiles.get("ev2_at_home", []),
