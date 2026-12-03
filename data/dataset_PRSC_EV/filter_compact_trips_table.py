@@ -59,8 +59,36 @@ def print_histogram():
 
     # print(trips_df.head(12))
 
+def print_distribution():
+    vehicle_days = trips_df[["veh_id", "date", "work_day"]].drop_duplicates(
+        ["veh_id", "date"]
+    )
+    inconsistent_days = (
+        trips_df.groupby(["veh_id", "date"])["work_day"].nunique().gt(1)
+    )
+    if inconsistent_days.any():
+        raise ValueError("work_day values are inconsistent within a vehicle-day")
+
+    distribution = (
+        vehicle_days.groupby("veh_id")["work_day"]
+        .agg(
+            work_days="sum",
+            non_work_days=lambda values: (~values).sum(),
+        )
+        .reset_index()
+    )
+    # sort by work_days descending, then non_work_days descending
+    distribution = distribution.sort_values(["work_days", "non_work_days"], ascending=[False, False])
+
+    distribution["total_days"] = distribution["work_days"] + distribution["non_work_days"]
+
+    output_path = Path(__file__).parent / "gpstrips_workday_counts_by_vehicle.csv"
+    distribution.to_csv(output_path, index=False)
+    print(f"Saved vehicle-day work/non-work counts to {output_path}")
+
 # save to new csv
 trips_df.to_csv(Path(__file__).parent / 'gpstrips_filtered.csv', index=False)
 
 if __name__ == "__main__":
-    print_histogram()
+    # print_histogram()
+    print_distribution()
