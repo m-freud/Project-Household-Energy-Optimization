@@ -2,15 +2,16 @@ import sqlite3
 from pathlib import Path
 import random
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
+ROOT_DIR = Path(__file__).resolve().parents[3]
 STAGING_DIR = ROOT_DIR / "sqlite" / "staging"
 CH_LOADS_DB = STAGING_DIR / "CH_loads.db"
 DE_PV_DB = STAGING_DIR / "DE_pv_gen.db"
-EV1_DB = STAGING_DIR / "VISTA_ev1_status.db"
-EV2_DB = STAGING_DIR / "VISTA_ev2_status.db"
+PSRC_DB = STAGING_DIR / "PSRC_ev_status.db"
 SOURCE_RUNTIME_DB = ROOT_DIR / "sqlite" / "source_runtime.db"
 TRAINING_DB = ROOT_DIR / "sqlite" / "source_runtime_training.db"
 
+PSRC_TRAINING_PROFILE_LIMIT = 1_000
+PSRC_TRAINING_SEED = 42
 PV_EXCLUDED_PLAYER = "residential3"
 PV_BEFORE_YEAR = 2018
 PV_FACTOR = 0.8
@@ -56,56 +57,83 @@ def create_pv_gen_table(conn: sqlite3.Connection) -> None:
                 f"pv_gen_pool is missing required columns: {sorted(missing_pool_columns)}"
             )
 
-        selected_columns = ", ".join(
-            (
-                f'CASE WHEN EXISTS ('
-                f'SELECT 1 FROM de.pv_gen_pool AS pool '
-                f'WHERE pool.household_id = ? AND pool.date = source.profile_date'
-                f') THEN COALESCE(('
-                f'SELECT profile."{column}" '
-                f'FROM de.pv_gen AS profile '
-                f'WHERE substr(profile.timestamp_utc, 1, 10) = source.profile_date '
-                f'AND profile.period = source.period - ('
-                f'SELECT pool.shift_periods FROM de.pv_gen_pool AS pool '
-                f'WHERE pool.household_id = ? AND pool.date = source.profile_date'
-                f')), 0) * ? ELSE NULL END AS "{column}"'
-            )
-            for column in training
-        )
-        included_player_placeholders = ", ".join("?" for _ in training)
-        query = f"""
-            CREATE TABLE main."pv_gen_replacement" AS
-            SELECT
-                source.timestamp_utc,
-                source.period,
-                {selected_columns}
-            FROM (
-                SELECT
-                    timestamp_utc,
-                    period,
-                    substr(timestamp_utc, 1, 10) AS profile_date,
-                    {", ".join(f'"{column}"' for column in training)}
-                FROM de.pv_gen
-                WHERE timestamp_utc < ?
-            ) AS source
-            WHERE EXISTS (
-                SELECT 1
-                FROM de.pv_gen_pool AS pool
-                WHERE pool.date = source.profile_date
-                  AND pool.household_id IN ({included_player_placeholders})
-            )
-            ORDER BY source.timestamp_utc
-        """
-        parameters = [
-            value
-            for column in training
-            for value in (column, column, PV_FACTOR)
-        ]
-        parameters.extend([f"{PV_BEFORE_YEAR}-01-01", *training])
-
         conn.execute('DROP TABLE IF EXISTS main."pv_gen_replacement"')
-        conn.execute(query, parameters)
-        row_count = conn.execute('SELECT COUNT(*) FROM main."pv_gen_replacement"').fetchone()[0]
+        cutoff_date = f"{PV_BEFORE_YEAR}-01-01"
+        player_placeholders = ", ".join("?" for _ in training)
+        pool_rows = conn.execute(
+            f"""
+            SELECT household_id, date, shift_periods
+            FROM de.pv_gen_pool
+            WHERE household_id IN ({player_placeholders})
+              AND date < ?
+            """,
+            [*training, cutoff_date],
+        ).fetchall()
+        shifts_by_date: dict[str, dict[str, int]] = {}
+        for household_id, date, shift_periods in pool_rows:
+            shifts_by_date.setdefault(str(date), {})[str(household_id)] = int(
+                shift_periods
+            )
+
+        selected_columns = ", ".join(f'"{column}"' for column in training)
+        source_rows = conn.execute(
+            f"""
+            SELECT timestamp_utc, period, {selected_columns}
+            FROM de.pv_gen
+            WHERE timestamp_utc < ?
+            ORDER BY timestamp_utc
+            """,
+            (cutoff_date,),
+        ).fetchall()
+        source_days: dict[str, dict[int, tuple]] = {}
+        for timestamp, period, *values in source_rows:
+            profile_date = str(timestamp)[:10]
+            if profile_date in shifts_by_date:
+                source_days.setdefault(profile_date, {})[int(period)] = tuple(values)
+
+        replacement_rows = []
+        for timestamp, period, *values in source_rows:
+            profile_date = str(timestamp)[:10]
+            shifts = shifts_by_date.get(profile_date)
+            if shifts is None:
+                continue
+            day_values = source_days[profile_date]
+            period = int(period)
+            profile_values = []
+            for index, column in enumerate(training):
+                shift = shifts.get(column)
+                if shift is None:
+                    profile_values.append(None)
+                    continue
+                source_period = period - shift
+                source_value = (
+                    day_values.get(source_period, (None,) * len(training))[index]
+                    if 1 <= source_period <= 96
+                    else None
+                )
+                profile_values.append(
+                    (float(source_value) if source_value is not None else 0.0)
+                    * PV_FACTOR
+                )
+            replacement_rows.append((timestamp, period, *profile_values))
+
+        column_definitions = ", ".join(
+            f'"{column}" REAL' for column in training
+        )
+        conn.execute(
+            'CREATE TABLE main."pv_gen_replacement" '
+            f'("timestamp_utc" TEXT, "period" INTEGER, {column_definitions})'
+        )
+        insert_columns = ", ".join(
+            f'"{column}"' for column in ("timestamp_utc", "period", *training)
+        )
+        placeholders = ", ".join("?" for _ in range(len(training) + 2))
+        conn.executemany(
+            f'INSERT INTO main."pv_gen_replacement" ({insert_columns}) '
+            f'VALUES ({placeholders})',
+            replacement_rows,
+        )
+        row_count = len(replacement_rows)
         conn.execute('DROP TABLE IF EXISTS main."pv_gen"')
         conn.execute(
             'ALTER TABLE main."pv_gen_replacement" RENAME TO "pv_gen"'
@@ -119,102 +147,147 @@ def create_pv_gen_table(conn: sqlite3.Connection) -> None:
         conn.execute("DETACH DATABASE de")
 
 
-def create_e1_status_table(conn: sqlite3.Connection) -> None:
-    """ev1_status: all VISTA profiles from households not used in runtime."""
-    conn.execute("ATTACH DATABASE ? AS vista", (str(EV1_DB),))
-    try:
-        profile_ids = [row[1] for row in conn.execute('PRAGMA vista.table_info("ev1_status")')][1:]
-        persons = dict(conn.execute("SELECT persid, HHID FROM vista.ev1_persons"))
-        shared_ids = {
-            persid
-            for (persid,) in conn.execute(
-                "SELECT persid FROM vista.ev1_persons "
-                "WHERE HHID IN ("
-                "SELECT HHID FROM vista.ev1_persons GROUP BY HHID "
-                "HAVING COUNT(DISTINCT persid) > 1)"
-            )
-        }
-        preferred = [pid for pid in profile_ids if persons[pid] and pid in shared_ids]
-        remaining = [pid for pid in profile_ids if pid not in shared_ids]
-        rng = random.Random(42)
-        rng.shuffle(preferred)
-        rng.shuffle(remaining)
-        runtime_ids = (preferred + remaining)[:250]
-        runtime_hhids = {persons[pid] for pid in runtime_ids}
-        training_ids = [pid for pid in profile_ids if persons[pid] not in runtime_hhids]
-
-        selected_columns = ", ".join(f'"{profile_id}"' for profile_id in training_ids)
-        conn.execute('DROP TABLE IF EXISTS main."ev1_status"')
-        conn.execute(
-            f'CREATE TABLE main."ev1_status" AS '
-            f'SELECT period, {selected_columns} FROM vista."ev1_status" ORDER BY period'
-        )
-        print(f"ev1_status: {len(training_ids)} training profiles, "
-              f"excluding {len(runtime_hhids)} runtime HHIDs")
-    finally:
-        conn.commit()
-        conn.execute("DETACH DATABASE vista")
-
-
-def create_e2_status_table(conn: sqlite3.Connection) -> None:
-    """ev2_status: 1,000 random profiles from HHIDs not used by runtime."""
-    conn.execute("ATTACH DATABASE ? AS vista", (str(EV2_DB),))
+def create_psrc_ev_status_tables(conn: sqlite3.Connection) -> None:
+    """Create capped PSRC training profiles after excluding runtime vehicles."""
+    conn.execute("ATTACH DATABASE ? AS psrc", (str(PSRC_DB),))
     conn.execute("ATTACH DATABASE ? AS runtime", (str(SOURCE_RUNTIME_DB),))
     try:
-        candidates = conn.execute(
-            "SELECT persid, HHID FROM vista.ev2_persons ORDER BY persid"
-        ).fetchall()
-        runtime_hhids = {
-            row[0] for row in conn.execute("SELECT HHID FROM runtime.ev2_persons")
+        runtime_vehicles = {
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT veh_id FROM runtime.psrc_runtime_profiles"
+            )
         }
+        vehicle_days: dict[str, list[str]] = {}
+        for veh_id, date in conn.execute(
+            "SELECT veh_id, date FROM psrc.ev_metadata ORDER BY veh_id, date"
+        ):
+            if veh_id not in runtime_vehicles:
+                vehicle_days.setdefault(str(veh_id), []).append(str(date))
 
-        rng = random.Random(42)
-        rng.shuffle(candidates)
-        eligible = []
-        used_hhids = set(runtime_hhids)
-        for persid, hhid in candidates:
-            if hhid not in used_hhids:
-                eligible.append((persid, hhid))
-                used_hhids.add(hhid)
-        if len(eligible) < 1000:
-            raise RuntimeError(f"Found only {len(eligible)} eligible EV2 HHIDs, need 1000")
-        selected = eligible[:1000]
+        if not vehicle_days:
+            raise RuntimeError("No non-runtime PSRC vehicle-days available for training")
+        if len(vehicle_days) > PSRC_TRAINING_PROFILE_LIMIT:
+            raise RuntimeError(
+                f"PSRC has {len(vehicle_days)} non-runtime vehicles, more than the "
+                f"{PSRC_TRAINING_PROFILE_LIMIT}-profile training cap"
+            )
 
-        columns = ", ".join(f'"{i}" INTEGER' for i in range(1, 1001))
-        conn.execute('DROP TABLE IF EXISTS main."ev2_status"')
-        conn.execute(
-            f'CREATE TABLE main."ev2_status" ("period" INTEGER PRIMARY KEY, {columns})'
+        rng = random.Random(PSRC_TRAINING_SEED)
+        selected_days = [
+            (veh_id, rng.choice(dates))
+            for veh_id, dates in sorted(vehicle_days.items())
+        ]
+        selected_set = set(selected_days)
+        remaining_days = [
+            (veh_id, date)
+            for veh_id, dates in vehicle_days.items()
+            for date in dates
+            if (veh_id, date) not in selected_set
+        ]
+        additional_count = min(
+            PSRC_TRAINING_PROFILE_LIMIT - len(selected_days),
+            len(remaining_days),
         )
-        conn.executemany(
-            'INSERT INTO main."ev2_status" (period) VALUES (?)',
-            [(period,) for period in range(1, 97)],
-        )
+        selected_days.extend(rng.sample(remaining_days, additional_count))
+        selected_days.sort()
 
-        conn.execute('DROP TABLE IF EXISTS main."ev2_persons"')
-        conn.execute(
-            "CREATE TABLE main.ev2_persons "
-            "(household_id INTEGER PRIMARY KEY, persid TEXT, HHID TEXT UNIQUE)"
-        )
-        for household_id, (persid, hhid) in enumerate(selected, start=1):
+        profile_statuses: dict[str, list[int]] = {}
+        profile_metadata: list[tuple[str, str, str]] = []
+        for profile_number, (veh_id, date) in enumerate(selected_days, start=1):
+            profile_id = str(profile_number)
             rows = conn.execute(
-                "SELECT period, status FROM vista.ev2_status WHERE persid = ? ORDER BY period",
-                (persid,),
+                """
+                SELECT period, status
+                FROM psrc.ev_status
+                WHERE veh_id = ? AND date = ?
+                ORDER BY period
+                """,
+                (veh_id, date),
             ).fetchall()
-            if len(rows) != 96:
-                raise ValueError(f"EV2 profile {persid}: expected 96 periods, got {len(rows)}")
-            conn.executemany(
-                f'UPDATE main."ev2_status" SET "{household_id}" = ? WHERE period = ?',
-                [(status, period) for period, status in rows],
-            )
-            conn.execute(
-                "INSERT INTO main.ev2_persons (household_id, persid, HHID) VALUES (?, ?, ?)",
-                (household_id, persid, hhid),
-            )
+            if [row[0] for row in rows] != list(range(1, 97)):
+                raise ValueError(
+                    f"PSRC {veh_id} {date}: expected 96 status periods for training"
+                )
+            profile_statuses[profile_id] = [int(row[1]) for row in rows]
+            profile_metadata.append((profile_id, veh_id, date))
 
+        profile_columns = [str(i) for i in range(1, len(selected_days) + 1)]
+        column_definitions = ", ".join(
+            f'"{profile_id}" INTEGER' for profile_id in profile_columns
+        )
+
+        for ev_num in (1, 2):
+            table_name = f"ev{ev_num}_status"
+            conn.execute(f'DROP TABLE IF EXISTS main."{table_name}"')
+            conn.execute(
+                f'CREATE TABLE main."{table_name}" '
+                f'("period" INTEGER PRIMARY KEY, {column_definitions})'
+            )
+            conn.executemany(
+                f'INSERT INTO main."{table_name}" ("period") VALUES (?)',
+                [(period,) for period in range(1, 97)],
+            )
+            profile_chunk_size = 250
+            for start in range(0, len(profile_columns), profile_chunk_size):
+                profile_chunk = profile_columns[start : start + profile_chunk_size]
+                assignments = ", ".join(
+                    f'"{profile_id}" = ?' for profile_id in profile_chunk
+                )
+                conn.executemany(
+                    f'UPDATE main."{table_name}" SET {assignments} '
+                    'WHERE "period" = ?',
+                    [
+                        (
+                            *(
+                                profile_statuses[profile_id][period - 1]
+                                for profile_id in profile_chunk
+                            ),
+                            period,
+                        )
+                        for period in range(1, 97)
+                    ],
+                )
+
+        conn.execute("DROP TABLE IF EXISTS main.ev1_persons")
+        conn.execute("""
+            CREATE TABLE main.ev1_persons (
+                persid TEXT PRIMARY KEY,
+                HHID TEXT NOT NULL,
+                date TEXT NOT NULL
+            )
+        """)
+        conn.executemany(
+            "INSERT INTO main.ev1_persons (persid, HHID, date) VALUES (?, ?, ?)",
+            profile_metadata,
+        )
+
+        conn.execute("DROP TABLE IF EXISTS main.ev2_persons")
+        conn.execute("""
+            CREATE TABLE main.ev2_persons (
+                household_id INTEGER PRIMARY KEY,
+                persid TEXT NOT NULL UNIQUE,
+                HHID TEXT NOT NULL,
+                date TEXT NOT NULL
+            )
+        """)
+        conn.executemany(
+            """
+            INSERT INTO main.ev2_persons (household_id, persid, HHID, date)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                (int(profile_id), profile_id, veh_id, date)
+                for profile_id, veh_id, date in profile_metadata
+            ],
+        )
         conn.commit()
-        print(f"ev2_status: {len(selected)} training profiles from unique non-runtime HHIDs")
+        print(
+            f"PSRC EV training: {len(profile_metadata)} vehicle-days from "
+            f"{len(vehicle_days)} non-runtime vehicles per channel"
+        )
     finally:
-        conn.execute("DETACH DATABASE vista")
+        conn.execute("DETACH DATABASE psrc")
         conn.execute("DETACH DATABASE runtime")
 
 
@@ -224,8 +297,7 @@ def main():
     try:
         create_load_table(conn)
         create_pv_gen_table(conn)
-        create_e1_status_table(conn)
-        create_e2_status_table(conn)
+        create_psrc_ev_status_tables(conn)
     finally:
         conn.close()
 

@@ -10,7 +10,7 @@ import pandas as pd
 ROOT_DIR = Path(__file__).resolve().parents[4]
 OUTPUT_DIR = Path(__file__).resolve().parent
 TRAINING_DATABASE_PATH = ROOT_DIR / "sqlite" / "source_runtime_training.db"
-SOURCE_DATABASE_PATH = ROOT_DIR / "sqlite" / "staging" / "VISTA_ev1_status.db"
+SOURCE_DATABASE_PATH = TRAINING_DATABASE_PATH
 RANDOM_SEED = 42
 PERIODS_PER_DAY = 96
 PROFILES_PER_CHUNK = 100
@@ -151,6 +151,9 @@ def create_train_features() -> None:
         ]
         split_output_dir = OUTPUT_DIR / split
         split_output_dir.mkdir(parents=True, exist_ok=True)
+        for output_path in split_output_dir.iterdir():
+            if output_path.is_file() and CHUNK_NAME_PATTERN.fullmatch(output_path.name):
+                output_path.unlink()
 
         for start in range(0, len(profile_features), PROFILES_PER_CHUNK):
             _write_chunk(
@@ -159,14 +162,6 @@ def create_train_features() -> None:
                 split_output_dir,
             )
 
-        for output_path in split_output_dir.iterdir():
-            if output_path.is_file() and CHUNK_NAME_PATTERN.fullmatch(output_path.name):
-                match = re.fullmatch(
-                    r"ev1_status_features_(\d+)-(\d+)\.parquet",
-                    output_path.name,
-                )
-                if match and int(match.group(2)) > len(profile_features):
-                    output_path.unlink()
         print(
             f"{split}: {len(profile_features)} profiles, "
             f"{len(household_ids_for_split)} households"
