@@ -79,6 +79,10 @@ STEPS: tuple[tuple[str, Path | None], ...] = (
     ),
     ("Build runtime database", Path("src/ingestion/external_data/create_replacement_db.py")),
     ("Build training database", Path("src/ingestion/external_data/create_training_tables.py")),
+    (
+        "Create longitudinal training profile manifest",
+        Path("src/ingestion/external_data/create_longitudinal_training_manifest.py"),
+    ),
 )
 
 
@@ -277,6 +281,7 @@ def _verify_outputs() -> None:
             "ev2_status",
             "ev_metadata",
             "ev_at_charging_station",
+            "longitudinal_profile_manifest",
         },
     }
     for path, required_tables in databases.items():
