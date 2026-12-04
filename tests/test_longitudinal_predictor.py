@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from xgboost import XGBRegressor
 
 from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_predictor import (
     LOAD_ANCHOR_HORIZONS,
@@ -12,6 +13,7 @@ from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_p
 from src.simulation.devices.ev import EV
 from src.simulation.household import Household
 from src.simulation.simulation import _load_runtime_model_assignments
+from tests.profile_mpc_performance import _Profiler
 
 
 class SequenceModel:
@@ -77,6 +79,58 @@ def test_load_model_banks_are_routed_and_cached_by_source_id(tmp_path, monkeypat
     assert len(first_bank) == len(second_bank) == len(LOAD_ANCHOR_HORIZONS)
     assert {path.parts[-3] for path, _ in loaded_paths[:8]} == {"entity-100"}
     assert {path.parts[-3] for path, _ in loaded_paths[8:]} == {"entity-200"}
+
+
+def test_single_step_mode_loads_only_the_entity_y1_model(tmp_path, monkeypatch):
+    predictor = LongitudinalMLPredictor(
+        model_root=tmp_path,
+        pv_gen_model_bank={1: object()},
+        prediction_mode="single_step",
+    )
+    loaded_paths = []
+
+    def load_model(path, model_class):
+        loaded_paths.append((Path(path), model_class))
+        return object()
+
+    monkeypatch.setattr(predictor, "_load_model", load_model)
+
+    model_bank = predictor._load_load_bank("100")
+
+    assert set(model_bank) == {1}
+    assert loaded_paths == [
+        (
+            tmp_path / "load" / "longitudinal" / "entity-100" / "y1" / "model.json",
+            XGBRegressor,
+        )
+    ]
+    assert predictor.base_load_interpolation == "recursive"
+
+
+def test_profile_wraps_models_loaded_lazily():
+    class LazyModel:
+        def predict(self, _features):
+            return [0]
+
+    class LazyPredictor:
+        def _load_model(self, _model_path, _model_class):
+            return LazyModel()
+
+        def predict(self):
+            model = self._load_model(
+                Path("models/ev/longitudinal/entity-100/y1/status.json"),
+                object,
+            )
+            return model.predict([[0]])
+
+    predictor = LazyPredictor()
+    profiler = _Profiler(predictor)
+
+    predictor.predict()
+
+    snapshot = profiler.snapshot()
+    assert snapshot["model_calls"]["longitudinal:entity-100:y1:status"] == 1
+    profiler.restore()
 
 
 def test_missing_entity_model_fails_with_its_path(tmp_path):

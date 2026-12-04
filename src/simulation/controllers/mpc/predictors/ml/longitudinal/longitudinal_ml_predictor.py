@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 from urllib.parse import quote
 
 import pandas as pd
@@ -85,8 +85,15 @@ class LongitudinalMLPredictor(AnchoredMLPredictor[XGBRegressor, XGBClassifier]):
         *,
         model_root: Path,
         pv_gen_model_bank: dict[int, XGBRegressor],
-        interpolation: str = "linear",
+        prediction_mode: Literal["single_step", "multi_model"] = "multi_model",
+        interpolation: str | None = None,
     ) -> None:
+        if prediction_mode not in {"single_step", "multi_model"}:
+            raise ValueError(f"Unknown longitudinal prediction mode: {prediction_mode}")
+        if interpolation is None:
+            interpolation = (
+                "recursive" if prediction_mode == "single_step" else "linear"
+            )
         super().__init__(
             base_load_model_bank={},
             pv_gen_model_bank=pv_gen_model_bank,
@@ -96,6 +103,7 @@ class LongitudinalMLPredictor(AnchoredMLPredictor[XGBRegressor, XGBClassifier]):
             pv_gen_interpolation=interpolation,
         )
         self.model_root = Path(model_root)
+        self.prediction_mode = prediction_mode
         self._load_banks_by_entity: dict[str, dict[int, XGBRegressor]] = {}
         self._ev_status_models_by_vehicle: dict[str, XGBClassifier] = {}
         self._ev_station_models_by_vehicle: dict[str, XGBClassifier | None] = {}
@@ -134,16 +142,17 @@ class LongitudinalMLPredictor(AnchoredMLPredictor[XGBRegressor, XGBClassifier]):
                 / "longitudinal"
                 / self._entity_directory(source_household_id)
             )
-            model_paths = {
-                1: entity_dir / "y1" / "model.json",
-                **{
-                    horizon: entity_dir
-                    / "per_horizon_single_step"
-                    / f"single_y{horizon}.json"
-                    for horizon in LOAD_ANCHOR_HORIZONS
-                    if horizon != 1
-                },
-            }
+            model_paths = {1: entity_dir / "y1" / "model.json"}
+            if self.prediction_mode == "multi_model":
+                model_paths.update(
+                    {
+                        horizon: entity_dir
+                        / "per_horizon_single_step"
+                        / f"single_y{horizon}.json"
+                        for horizon in LOAD_ANCHOR_HORIZONS
+                        if horizon != 1
+                    }
+                )
             self._load_banks_by_entity[source_household_id] = {
                 horizon: self._load_model(path, XGBRegressor)
                 for horizon, path in model_paths.items()

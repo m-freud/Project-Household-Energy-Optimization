@@ -10,7 +10,7 @@ class StubModel:
         return [0.0] * len(features)
 
 
-def test_longitudinal_controller_is_registered(monkeypatch, tmp_path):
+def test_longitudinal_controller_variants_are_registered(monkeypatch, tmp_path):
     stub_model = StubModel()
     runtime_database = tmp_path / "source_runtime.db"
     with sqlite3.connect(runtime_database) as connection:
@@ -50,14 +50,31 @@ def test_longitudinal_controller_is_registered(monkeypatch, tmp_path):
     )
 
     factories = controller_factories.build_controller_factories(
-        ["mpc_longitudinal", "mpc_multi_model"]
+        [
+            "mpc_long_single_step",
+            "mpc_long_multi_model",
+            "mpc_multi_model",
+        ]
     )
-    controller = factories["mpc_longitudinal"](Household(), default_scenario)
+    single_step_controller = factories["mpc_long_single_step"](
+        Household(),
+        default_scenario,
+    )
+    multi_model_controller = factories["mpc_long_multi_model"](
+        Household(),
+        default_scenario,
+    )
     approach_a_controller = factories["mpc_multi_model"](
         Household(),
         default_scenario,
     )
 
-    assert controller.name == "mpc_longitudinal"
-    assert controller.predictor.__class__.__name__ == "LongitudinalMLPredictor"
+    assert single_step_controller.name == "mpc_long_single_step"
+    assert single_step_controller.predictor.prediction_mode == "single_step"
+    assert single_step_controller.predictor.base_load_interpolation == "recursive"
+    assert set(single_step_controller.predictor.pv_gen_model_bank) == {1}
+    assert multi_model_controller.name == "mpc_long_multi_model"
+    assert multi_model_controller.predictor.prediction_mode == "multi_model"
+    assert multi_model_controller.predictor.base_load_interpolation == "linear"
+    assert set(multi_model_controller.predictor.pv_gen_model_bank) == {1, 2}
     assert approach_a_controller.name == "mpc_multi_model"

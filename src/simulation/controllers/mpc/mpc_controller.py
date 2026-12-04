@@ -312,15 +312,20 @@ class MPCController(BaseController):
         # compile problem or reuse uf possible
         self._ensure_compiled_problem(planning_horizon)
 
-        # make predictions
-        predictions: dict[str, list] = self.predictor.predict(household, planning_horizon)
-
-        # compute tail mask to block controls after day 1
+        # Forecasts beyond the end of the simulated day cannot affect controls.
         tail_mask = self._tail_mask(current_timestep, planning_horizon)
+        active_horizon = int(np.count_nonzero(tail_mask))
+
+        # make predictions
+        predictions: dict[str, list] = self.predictor.predict(
+            household,
+            active_horizon,
+        )
+
         # Prediction index 0 is the current observation needed by MPC. Forecast
         # logging starts at index 1, where horizon 1 means current_timestep + 1.
         # Exclude the synthetic tail beyond the final actual timestep.
-        forecast_horizon = max(0, int(np.count_nonzero(tail_mask)) - 1)
+        forecast_horizon = max(0, active_horizon - 1)
 
         # log predictions for later analysis
         for target, values in predictions.items():
@@ -384,7 +389,9 @@ class MPCController(BaseController):
                 ev1_driving = np.asarray(ev1_status_profile, dtype=int) == 1
             else:
                 ev1_driving = 1.0 - ev1_availability
-            ev1_drive_load = np.asarray(ev1_load_profile, dtype=float) * ev1_driving
+            ev1_drive_load = (
+                np.asarray(ev1_load_profile, dtype=float) * ev1_driving * tail_mask
+            )
             ev1_station_price = np.asarray(ev1_buy_price_profile, dtype=float) * ev1_station_mask
             ev1_profile_max_charge = np.asarray(ev1_max_charge_profile, dtype=float)
             ev1_device_max_charge = float(self.ev1_control_bounds[1])
@@ -419,7 +426,9 @@ class MPCController(BaseController):
                 ev2_driving = np.asarray(ev2_status_profile, dtype=int) == 1
             else:
                 ev2_driving = 1.0 - ev2_availability
-            ev2_drive_load = np.asarray(ev2_load_profile, dtype=float) * ev2_driving
+            ev2_drive_load = (
+                np.asarray(ev2_load_profile, dtype=float) * ev2_driving * tail_mask
+            )
             ev2_station_price = np.asarray(ev2_buy_price_profile, dtype=float) * ev2_station_mask
             ev2_profile_max_charge = np.asarray(ev2_max_charge_profile, dtype=float)
             ev2_device_max_charge = float(self.ev2_control_bounds[1])
