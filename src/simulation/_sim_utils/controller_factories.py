@@ -10,6 +10,10 @@ from src.simulation.controllers.mpc.mpc_controller import MPCController
 from src.simulation.controllers.mpc.predictors.base_predictor import BasePredictor
 from src.simulation.controllers.mpc.predictors.history_avg.history_avg_predictor import HistoryAveragePredictor
 from src.simulation.controllers.mpc.predictors.ml.anchored.anchored_ml_predictor import AnchoredMLPredictor
+from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_predictor import (
+    LongitudinalMLPredictor,
+    validate_longitudinal_station_model_coverage,
+)
 from src.simulation.controllers.mpc.predictors.ml.single_step.single_step_ml_predictor import SingleStepMLPredictor as RecursiveMLPredictor
 from src.simulation.controllers.mpc.predictors.oracle.oracle_predictor import OraclePredictor
 from src.simulation.controllers.stepwise.step_functions.basic_examples import no_control
@@ -327,6 +331,21 @@ def build_multi_model_high_res_predictor(
     )
 
 
+def build_longitudinal_predictor(
+    model_directories_by_target: dict[str, Path],
+) -> LongitudinalMLPredictor:
+    _ = model_directories_by_target
+    model_root = RuntimeConfig.ROOT_DIR / "models"
+    validate_longitudinal_station_model_coverage(
+        model_root,
+        RuntimeConfig.SOURCE_SQLITE_PATH,
+    )
+    return LongitudinalMLPredictor(
+        model_root=model_root,
+        pv_gen_model_bank=_load_lateral_anchor_model_bank("pv", XGBRegressor),
+    )
+
+
 def build_controller_factories(
     requested_names: list[str] | None = None,
 ) -> dict[str, Callable[[Household, Scenario], BaseController]]:
@@ -347,6 +366,7 @@ def build_controller_factories(
         "mpc_multi_model_anchored_recursive",
         "mpc_multi_step_high_res",
         "mpc_multi_model_high_res",
+        "mpc_longitudinal",
     }
     selected_names = (
         available_names
@@ -397,6 +417,7 @@ def build_controller_factories(
             "mpc_multi_model_anchored_recursive",
             "mpc_multi_step_high_res",
             "mpc_multi_model_high_res",
+            "mpc_longitudinal",
         }
     ):
         return factories
@@ -422,6 +443,7 @@ def build_controller_factories(
             interpolation="anchored_recursive",
         ),
         "mpc_multi_model_high_res": build_multi_model_high_res_predictor,
+        "mpc_longitudinal": build_longitudinal_predictor,
     }
     for name, build_predictor in predictor_builders.items():
         if name in selected_names:

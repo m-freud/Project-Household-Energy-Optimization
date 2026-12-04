@@ -26,11 +26,14 @@ class Household:
         self.current_timestep = start_time  # start time of the simulation for this household
         self.household_id = household_id
         self.base_load_profile_date: str | None = None
+        self.base_load_source_household_id: str | None = None
         self.pv_profile_date: str | None = None
         self.ev1_profile_date: str | None = None
         self.ev2_profile_date: str | None = None
         self.ev1_work_day: bool | None = None
         self.ev2_work_day: bool | None = None
+        self.ev1_veh_id: str | None = None
+        self.ev2_veh_id: str | None = None
 
         # you can create empty or full
         self.scenario = scenario

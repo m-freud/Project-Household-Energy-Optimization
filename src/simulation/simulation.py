@@ -1,6 +1,7 @@
 # paste this to enable src. imports# paste this to enable src. imports
 import os
 from pathlib import Path
+import sqlite3
 import sys
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -41,6 +42,42 @@ from typing import Callable
 
 
 _WORKER_RUN_CONTEXT: RunContext | None = None
+
+
+def _load_runtime_model_assignments(
+    cursor: sqlite3.Cursor,
+    household_id: int,
+    household: Household,
+) -> None:
+    load_profile = cursor.execute(
+        """
+        SELECT source_household_id, date
+        FROM runtime_load_profiles
+        WHERE household_id = ?
+        """,
+        (household_id,),
+    ).fetchone()
+    if load_profile is None:
+        raise ValueError(f"No runtime load mapping for household {household_id}")
+    household.base_load_source_household_id = str(load_profile[0])
+    household.base_load_profile_date = str(load_profile[1])
+
+    for ev_num in (1, 2):
+        ev_profile = cursor.execute(
+            """
+            SELECT veh_id, date, work_day
+            FROM psrc_runtime_profiles
+            WHERE ev_num = ? AND household_id = ?
+            """,
+            (ev_num, household_id),
+        ).fetchone()
+        if ev_profile is None:
+            raise ValueError(
+                f"No runtime EV{ev_num} profile mapping for household {household_id}"
+            )
+        setattr(household, f"ev{ev_num}_veh_id", str(ev_profile[0]))
+        setattr(household, f"ev{ev_num}_profile_date", str(ev_profile[1]))
+        setattr(household, f"ev{ev_num}_work_day", bool(ev_profile[2]))
 
 
 def _format_duration(seconds: float) -> str:
@@ -391,13 +428,11 @@ class Simulation:
             measurements=self.env_inputs
         )
 
-        load_profile = self.sqlite_cursor.execute(
-            "SELECT date FROM runtime_load_profiles WHERE household_id = ?",
-            (household_id,),
-        ).fetchone()
-        if load_profile is None:
-            raise ValueError(f"No runtime load date mapping for household {household_id}")
-        household.base_load_profile_date = str(load_profile[0])
+        _load_runtime_model_assignments(
+            self.sqlite_cursor,
+            household_id,
+            household,
+        )
         if household.has_pv:
             pv_profile = self.sqlite_cursor.execute(
                 "SELECT date FROM runtime_pv_profiles WHERE household_id = ?",
@@ -406,22 +441,6 @@ class Simulation:
             if pv_profile is None:
                 raise ValueError(f"No runtime PV date mapping for household {household_id}")
             household.pv_profile_date = str(pv_profile[0])
-
-        for ev_num in (1, 2):
-            ev_profile = self.sqlite_cursor.execute(
-                """
-                SELECT date, work_day
-                FROM psrc_runtime_profiles
-                WHERE ev_num = ? AND household_id = ?
-                """,
-                (ev_num, household_id),
-            ).fetchone()
-            if ev_profile is None:
-                raise ValueError(
-                    f"No runtime EV{ev_num} profile mapping for household {household_id}"
-                )
-            setattr(household, f"ev{ev_num}_profile_date", str(ev_profile[0]))
-            setattr(household, f"ev{ev_num}_work_day", bool(ev_profile[1]))
 
         # household gets access to prices over day 
         household.buy_price_day_profile = self.household_profiles["buy_price"]
