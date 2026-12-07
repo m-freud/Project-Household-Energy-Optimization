@@ -375,6 +375,12 @@ def main() -> None:
         action="store_true",
         help="Train all configured direct horizons for load and/or PV.",
     )
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        choices=LOAD_DIRECT_HORIZONS,
+        help="Train only this direct load horizon; use together with --targets load.",
+    )
     args = parser.parse_args()
     train_selected_models(
         tuple(args.targets),
