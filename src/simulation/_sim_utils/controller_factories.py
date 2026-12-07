@@ -226,64 +226,6 @@ def build_single_step_predictor(
     )
 
 
-# def build_multi_step_predictor(
-#     model_directories_by_target: dict[str, Path],
-#     interpolation: Literal["linear", "recursive", "anchored_recursive"] = "linear",
-# ) -> GlobalModelMLPredictor:
-#     return GlobalModelMLPredictor(
-#         base_load_model=_load_xgb_model(
-#             model_directories_by_target["base_load"] / "multi_step" / "multi_step.json",
-#             XGBRegressor,
-#         ),
-#         pv_gen_model=_load_xgb_model(
-#             model_directories_by_target["pv_gen"] / "multi_step" / "multi_step.json",
-#             XGBRegressor,
-#         ),
-#         ev1_model=_load_xgb_model(
-#             model_directories_by_target["ev1_status"] / "multi_step" / "multi_step.json",
-#             XGBClassifier,
-#         ),
-#         ev2_model=_load_xgb_model(
-#             model_directories_by_target["ev2_status"] / "multi_step" / "multi_step.json",
-#             XGBClassifier,
-#         ),
-#         base_load_interpolation=interpolation,
-#         pv_gen_interpolation=interpolation,
-#     )
-
-
-# def build_multi_step_high_res_predictor(
-#     model_directories_by_target: dict[str, Path],
-# ) -> GlobalModelMLPredictor:
-#     return GlobalModelMLPredictor(
-#         base_load_model=_load_xgb_model(
-#             model_directories_by_target["base_load"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBRegressor,
-#         ),
-#         pv_gen_model=_load_xgb_model(
-#             model_directories_by_target["pv_gen"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBRegressor,
-#         ),
-#         ev1_model=_load_xgb_model(
-#             model_directories_by_target["ev1_status"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBClassifier,
-#         ),
-#         ev2_model=_load_xgb_model(
-#             model_directories_by_target["ev2_status"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBClassifier,
-#         ),
-#         prediction_horizons=tuple(range(1, 96)),
-#     )
-
-
 def build_multi_model_predictor(
     model_directories_by_target: dict[str, Path],
     interpolation: Literal["linear", "recursive", "anchored_recursive"] = "linear",
@@ -376,20 +318,14 @@ def build_controller_factories(
         "mpc_oracle",
         "mpc_history_avg",
         "mpc_single_step",
-        "mpc_multi_step",
-        "mpc_multi_step_recursive",
-        "mpc_multi_step_anchored_recursive",
         "mpc_multi_model",
         "mpc_multi_model_recursive",
         "mpc_multi_model_anchored_recursive",
-        "mpc_multi_step_high_res",
-        "mpc_multi_model_high_res",
         "mpc_long_single_step",
         "mpc_long_multi_model",
     }
     selected_names = (
         available_names
-        # - {"mpc_multi_step_high_res", "mpc_multi_model_high_res"}
         if requested_names is None
         else set(requested_names)
     )
@@ -428,14 +364,9 @@ def build_controller_factories(
         name in selected_names
         for name in {
             "mpc_single_step",
-            "mpc_multi_step",
-            "mpc_multi_step_recursive",
-            "mpc_multi_step_anchored_recursive",
             "mpc_multi_model",
             "mpc_multi_model_recursive",
             "mpc_multi_model_anchored_recursive",
-            "mpc_multi_step_high_res",
-            "mpc_multi_model_high_res",
             "mpc_long_single_step",
             "mpc_long_multi_model",
         }

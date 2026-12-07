@@ -22,12 +22,8 @@ from src.sqlite_connection import create_source_connection
 
 CONTROLLERS = (
     "mpc_single_step",
-    "mpc_multi_step",
-    "mpc_multi_step_recursive",
     "mpc_multi_model",
     "mpc_multi_model_recursive",
-    "mpc_multi_step_high_res",
-    "mpc_multi_model_high_res",
     "mpc_long_single_step",
     "mpc_long_multi_model",
 )
