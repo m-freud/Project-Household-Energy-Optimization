@@ -18,6 +18,9 @@ from src.simulation.controllers.mpc.predictors.ml.model_interface import (
     TRegressor,
     TClassifier,
 )
+from src.simulation.controllers.mpc.predictors.ml.single_step.helpers.pooled_ev_status import (
+    predict_pooled_ev_status,
+)
 
 from src.simulation.controllers.mpc.predictors.ml.anchored.helpers.ev_status import predict_ev_status
 from src.simulation.controllers.mpc.predictors.ml.anchored.helpers.base_load import predict_base_load
@@ -31,6 +34,8 @@ class AnchoredMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
             pv_gen_model_bank: dict[int, TRegressor],
             ev1_model_bank: dict[int, TClassifier],
             ev2_model_bank: dict[int, TClassifier],
+            ev_status_model: TClassifier | None = None,
+            ev_station_model: TClassifier | None = None,
 
             base_load_interpolation: str = "linear",
             pv_gen_interpolation: str = "linear",
@@ -42,12 +47,22 @@ class AnchoredMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
         self.pv_gen_model_bank = pv_gen_model_bank
         self.ev1_model_bank = ev1_model_bank
         self.ev2_model_bank = ev2_model_bank
+        self.ev_status_model = ev_status_model
+        self.ev_station_model = ev_station_model
         self.base_load_interpolation = base_load_interpolation
         self.pv_gen_interpolation = pv_gen_interpolation
         self.ev1_interpolation = ev1_interpolation
         self.ev2_interpolation = ev2_interpolation
 
     def predict_ev_status(self, household: Household, horizon: int, ev_key: str|None = None) -> dict:
+        if self.ev_status_model is not None:
+            return predict_pooled_ev_status(
+                status_model=self.ev_status_model,
+                station_model=self.ev_station_model,
+                household=household,
+                horizon=horizon,
+                ev_key=ev_key,
+            )
         if self.ev1_model_bank is None and self.ev2_model_bank is None:
             return {
                 "ev1_at_home": [0] * horizon,

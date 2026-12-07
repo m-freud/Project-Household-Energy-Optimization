@@ -37,6 +37,7 @@ def predict_pv_gen(
                 daylight_start=daylight["earliest_start"],
                 daylight_end=daylight["latest_end"],
                 required_features=model_features,
+                profile_date=household.pv_profile_date,
             )
 
         def try_bypass(

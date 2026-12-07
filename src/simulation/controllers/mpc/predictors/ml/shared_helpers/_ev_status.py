@@ -1,7 +1,115 @@
 from collections.abc import Collection
 
 from src.runtime_config import RuntimeConfig
-from src.simulation.controllers.mpc.predictors.ml.shared_helpers._misc import encode_time_cyclic
+from src.simulation.controllers.mpc.predictors.ml.shared_helpers._misc import (
+    encode_calendar_date,
+    encode_time_cyclic,
+)
+
+
+def _build_ev_channel_neutral_features(
+    ev_status_data: dict,
+    required_features: Collection[str] | None = None,
+) -> dict[str, int | float]:
+    requested = set(required_features) if required_features is not None else None
+
+    def needs(name: str) -> bool:
+        return requested is None or name in requested
+
+    timestep = int(ev_status_data["timestep"])
+    status = int(ev_status_data["status"])
+    status_sequence = [
+        int(value) for value in ev_status_data.get("status_history", [])
+    ] + [status]
+    features: dict[str, int | float] = {}
+
+    if needs("timestep"):
+        features["timestep"] = timestep
+    if needs("status"):
+        features["status"] = status
+    if needs("time_sin") or needs("time_cos"):
+        time_sin, time_cos = encode_time_cyclic(timestep)
+        if needs("time_sin"):
+            features["time_sin"] = time_sin
+        if needs("time_cos"):
+            features["time_cos"] = time_cos
+    if needs("steps_in_current_state"):
+        steps = 1
+        for previous in reversed(status_sequence[:-1]):
+            if previous != status:
+                break
+            steps += 1
+        features["steps_in_current_state"] = steps
+    if needs("phase_id"):
+        seen_parked = 2 in status_sequence
+        if status == 2:
+            phase_id = 2
+        elif status == 1:
+            phase_id = 3 if seen_parked else 1
+        else:
+            phase_id = 4 if seen_parked else 0
+        features["phase_id"] = phase_id
+
+    for lag in (1, 2, 4, 8):
+        lag_name = f"status_lag_{lag}"
+        pad_name = f"{lag_name}_is_pad"
+        if not (needs(lag_name) or needs(pad_name)):
+            continue
+        index = len(status_sequence) - 1 - lag
+        lag_value = status_sequence[index] if index >= 0 else -1
+        if needs(lag_name):
+            features[lag_name] = lag_value
+        if needs(pad_name):
+            features[pad_name] = int(index < 0)
+
+    calendar_names = {
+        *(f"weekday_{day}" for day in range(7)),
+        *(f"month_{month}" for month in range(1, 13)),
+    }
+    if requested is None or requested & calendar_names:
+        profile_date = ev_status_data.get("profile_date")
+        if profile_date is None:
+            raise ValueError("profile_date is required for calendar model features")
+        for name, value in encode_calendar_date(str(profile_date)).items():
+            if needs(name):
+                features[name] = value
+    if needs("work_day"):
+        work_day = ev_status_data.get("work_day")
+        if work_day is None:
+            raise ValueError("work_day is required for EV model features")
+        features["work_day"] = int(bool(work_day))
+    return features
+
+
+def _build_ev_station_features(
+    ev_status_data: dict,
+    required_features: Collection[str] | None = None,
+) -> dict[str, int | float]:
+    requested = set(required_features) if required_features is not None else None
+    features = _build_ev_channel_neutral_features(
+        ev_status_data,
+        required_features=required_features,
+    )
+
+    def needs(name: str) -> bool:
+        return requested is None or name in requested
+
+    station_sequence = [
+        int(value) for value in ev_status_data.get("station_history", [])
+    ] + [int(ev_status_data["at_charging_station"])]
+    if needs("at_charging_station"):
+        features["at_charging_station"] = station_sequence[-1]
+    for lag in (1, 2, 4, 8):
+        lag_name = f"station_lag_{lag}"
+        pad_name = f"{lag_name}_is_pad"
+        if not (needs(lag_name) or needs(pad_name)):
+            continue
+        index = len(station_sequence) - 1 - lag
+        if needs(lag_name):
+            features[lag_name] = station_sequence[index] if index >= 0 else -1
+        if needs(pad_name):
+            features[pad_name] = int(index < 0)
+    return features
 
 
 def _get_phase_id_seq(status_seq: list[int]) -> list[int]:

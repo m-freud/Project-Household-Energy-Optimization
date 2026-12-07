@@ -13,5 +13,7 @@ sqlite/ch_smart_meters.db
 
 ch_smart_meters.db
 dataset_CH/
+
+*.db-journal
 /data/dataset_PRSC_EV/**
 !/data/dataset_PRSC_EV/**/*.py

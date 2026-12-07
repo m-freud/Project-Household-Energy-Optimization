@@ -10,6 +10,10 @@ from src.simulation.controllers.mpc.mpc_controller import MPCController
 from src.simulation.controllers.mpc.predictors.base_predictor import BasePredictor
 from src.simulation.controllers.mpc.predictors.history_avg.history_avg_predictor import HistoryAveragePredictor
 from src.simulation.controllers.mpc.predictors.ml.anchored.anchored_ml_predictor import AnchoredMLPredictor
+from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_predictor import (
+    LongitudinalMLPredictor,
+    validate_longitudinal_station_model_coverage,
+)
 from src.simulation.controllers.mpc.predictors.ml.single_step.single_step_ml_predictor import SingleStepMLPredictor as RecursiveMLPredictor
 from src.simulation.controllers.mpc.predictors.oracle.oracle_predictor import OraclePredictor
 from src.simulation.controllers.stepwise.step_functions.basic_examples import no_control
@@ -20,7 +24,7 @@ from src.simulation.controllers.stepwise.stepwise_controller import StepwiseCont
 from src.simulation.household import Household
 from src.simulation.scenarios.scenario import Scenario
 from src.runtime_config import RuntimeConfig
-from typing import Callable, TypeVar
+from typing import TypeVar
 from xgboost import XGBClassifier, XGBRegressor
 import re
 
@@ -142,6 +146,45 @@ def _load_composite_model_bank(
     return model_bank
 
 
+def _load_lateral_anchor_model_bank(
+    dataset: Literal["load", "pv"],
+    model_class: type[TXGBModel],
+) -> dict[int, TXGBModel]:
+    model_root = RuntimeConfig.ROOT_DIR / "models" / dataset
+    model_path_by_horizon = {
+        1: model_root / "lateral" / "y1" / "model.json",
+        **{
+            horizon: model_root
+            / "per_horizon_single_step"
+            / f"single_y{horizon}.json"
+            for horizon in (
+                (2, 4, 8, 16, 32, 64, 80)
+                if dataset == "load"
+                else (2, 4, 8, 16, 32, 64)
+            )
+        },
+    }
+    return {
+        horizon: _load_xgb_model(model_path, model_class)
+        for horizon, model_path in model_path_by_horizon.items()
+    }
+
+
+def _load_lateral_single_step_model(
+    dataset: Literal["load", "pv"],
+    model_class: type[TXGBModel],
+) -> TXGBModel:
+    model_path = (
+        RuntimeConfig.ROOT_DIR
+        / "models"
+        / dataset
+        / "lateral"
+        / "y1"
+        / "model.json"
+    )
+    return _load_xgb_model(model_path, model_class)
+
+
 def _load_high_res_composite_model_bank(
     target: str,
     model_class: type[TXGBModel],
@@ -168,108 +211,44 @@ def _load_high_res_composite_model_bank(
 def build_single_step_predictor(
     model_directories_by_target: dict[str, Path],
 ) -> RecursiveMLPredictor:
+    model_root = RuntimeConfig.ROOT_DIR / "models"
     return RecursiveMLPredictor(
-        base_load_model=_load_xgb_model(
-            model_directories_by_target["base_load"] / "single_step" / "single_step.json",
-            XGBRegressor,
-        ),
-        pv_gen_model=_load_xgb_model(
-            model_directories_by_target["pv_gen"] / "single_step" / "single_step.json",
-            XGBRegressor,
-        ),
-        ev1_status_model=_load_xgb_model(
-            model_directories_by_target["ev1_status"] / "single_step" / "single_step.json",
+        base_load_model=_load_lateral_single_step_model("load", XGBRegressor),
+        pv_gen_model=_load_lateral_single_step_model("pv", XGBRegressor),
+        ev_status_model=_load_xgb_model(
+            model_root / "ev" / "lateral" / "y1" / "status.json",
             XGBClassifier,
         ),
-        ev2_status_model=_load_xgb_model(
-            model_directories_by_target["ev2_status"] / "single_step" / "single_step.json",
+        ev_station_model=_load_xgb_model(
+            model_root / "ev" / "lateral" / "y1" / "charging_station.json",
             XGBClassifier,
         ),
     )
-
-
-# def build_multi_step_predictor(
-#     model_directories_by_target: dict[str, Path],
-#     interpolation: Literal["linear", "recursive", "anchored_recursive"] = "linear",
-# ) -> GlobalModelMLPredictor:
-#     return GlobalModelMLPredictor(
-#         base_load_model=_load_xgb_model(
-#             model_directories_by_target["base_load"] / "multi_step" / "multi_step.json",
-#             XGBRegressor,
-#         ),
-#         pv_gen_model=_load_xgb_model(
-#             model_directories_by_target["pv_gen"] / "multi_step" / "multi_step.json",
-#             XGBRegressor,
-#         ),
-#         ev1_model=_load_xgb_model(
-#             model_directories_by_target["ev1_status"] / "multi_step" / "multi_step.json",
-#             XGBClassifier,
-#         ),
-#         ev2_model=_load_xgb_model(
-#             model_directories_by_target["ev2_status"] / "multi_step" / "multi_step.json",
-#             XGBClassifier,
-#         ),
-#         base_load_interpolation=interpolation,
-#         pv_gen_interpolation=interpolation,
-#     )
-
-
-# def build_multi_step_high_res_predictor(
-#     model_directories_by_target: dict[str, Path],
-# ) -> GlobalModelMLPredictor:
-#     return GlobalModelMLPredictor(
-#         base_load_model=_load_xgb_model(
-#             model_directories_by_target["base_load"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBRegressor,
-#         ),
-#         pv_gen_model=_load_xgb_model(
-#             model_directories_by_target["pv_gen"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBRegressor,
-#         ),
-#         ev1_model=_load_xgb_model(
-#             model_directories_by_target["ev1_status"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBClassifier,
-#         ),
-#         ev2_model=_load_xgb_model(
-#             model_directories_by_target["ev2_status"]
-#             / "multi_step"
-#             / "multi_step_(1-95).json",
-#             XGBClassifier,
-#         ),
-#         prediction_horizons=tuple(range(1, 96)),
-#     )
 
 
 def build_multi_model_predictor(
     model_directories_by_target: dict[str, Path],
     interpolation: Literal["linear", "recursive", "anchored_recursive"] = "linear",
 ) -> AnchoredMLPredictor:
+    model_root = RuntimeConfig.ROOT_DIR / "models" / "ev" / "lateral" / "y1"
     return AnchoredMLPredictor(
-        base_load_model_bank=_load_composite_model_bank(
-            "base_load",
+        base_load_model_bank=_load_lateral_anchor_model_bank(
+            "load",
             XGBRegressor,
-            model_directories_by_target,
         ),
-        pv_gen_model_bank=_load_composite_model_bank(
-            "pv_gen",
+        pv_gen_model_bank=_load_lateral_anchor_model_bank(
+            "pv",
             XGBRegressor,
-            model_directories_by_target,
         ),
-        ev1_model_bank=_load_composite_model_bank(
-            "ev1_status",
+        ev1_model_bank={},
+        ev2_model_bank={},
+        ev_status_model=_load_xgb_model(
+            model_root / "status.json",
             XGBClassifier,
-            model_directories_by_target,
         ),
-        ev2_model_bank=_load_composite_model_bank(
-            "ev2_status",
+        ev_station_model=_load_xgb_model(
+            model_root / "charging_station.json",
             XGBClassifier,
-            model_directories_by_target,
         ),
         base_load_interpolation=interpolation,
         pv_gen_interpolation=interpolation,
@@ -303,6 +282,30 @@ def build_multi_model_high_res_predictor(
     )
 
 
+def build_longitudinal_predictor(
+    model_directories_by_target: dict[str, Path],
+    *,
+    prediction_mode: Literal["single_step", "multi_model"],
+) -> LongitudinalMLPredictor:
+    _ = model_directories_by_target
+    model_root = RuntimeConfig.ROOT_DIR / "models"
+    validate_longitudinal_station_model_coverage(
+        model_root,
+        RuntimeConfig.SOURCE_SQLITE_PATH,
+    )
+    if prediction_mode == "single_step":
+        pv_gen_model_bank = {
+            1: _load_lateral_single_step_model("pv", XGBRegressor)
+        }
+    else:
+        pv_gen_model_bank = _load_lateral_anchor_model_bank("pv", XGBRegressor)
+    return LongitudinalMLPredictor(
+        model_root=model_root,
+        pv_gen_model_bank=pv_gen_model_bank,
+        prediction_mode=prediction_mode,
+    )
+
+
 def build_controller_factories(
     requested_names: list[str] | None = None,
 ) -> dict[str, Callable[[Household, Scenario], BaseController]]:
@@ -315,18 +318,14 @@ def build_controller_factories(
         "mpc_oracle",
         "mpc_history_avg",
         "mpc_single_step",
-        "mpc_multi_step",
-        "mpc_multi_step_recursive",
-        "mpc_multi_step_anchored_recursive",
         "mpc_multi_model",
         "mpc_multi_model_recursive",
         "mpc_multi_model_anchored_recursive",
-        "mpc_multi_step_high_res",
-        "mpc_multi_model_high_res",
+        "mpc_long_single_step",
+        "mpc_long_multi_model",
     }
     selected_names = (
         available_names
-        # - {"mpc_multi_step_high_res", "mpc_multi_model_high_res"}
         if requested_names is None
         else set(requested_names)
     )
@@ -365,14 +364,11 @@ def build_controller_factories(
         name in selected_names
         for name in {
             "mpc_single_step",
-            "mpc_multi_step",
-            "mpc_multi_step_recursive",
-            "mpc_multi_step_anchored_recursive",
             "mpc_multi_model",
             "mpc_multi_model_recursive",
             "mpc_multi_model_anchored_recursive",
-            "mpc_multi_step_high_res",
-            "mpc_multi_model_high_res",
+            "mpc_long_single_step",
+            "mpc_long_multi_model",
         }
     ):
         return factories
@@ -398,6 +394,14 @@ def build_controller_factories(
             interpolation="anchored_recursive",
         ),
         "mpc_multi_model_high_res": build_multi_model_high_res_predictor,
+        "mpc_long_single_step": partial(
+            build_longitudinal_predictor,
+            prediction_mode="single_step",
+        ),
+        "mpc_long_multi_model": partial(
+            build_longitudinal_predictor,
+            prediction_mode="multi_model",
+        ),
     }
     for name, build_predictor in predictor_builders.items():
         if name in selected_names:

@@ -1,6 +1,7 @@
 # paste this to enable src. imports# paste this to enable src. imports
 import os
 from pathlib import Path
+import sqlite3
 import sys
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -41,6 +42,42 @@ from typing import Callable
 
 
 _WORKER_RUN_CONTEXT: RunContext | None = None
+
+
+def _load_runtime_model_assignments(
+    cursor: sqlite3.Cursor,
+    household_id: int,
+    household: Household,
+) -> None:
+    load_profile = cursor.execute(
+        """
+        SELECT source_household_id, date
+        FROM runtime_load_profiles
+        WHERE household_id = ?
+        """,
+        (household_id,),
+    ).fetchone()
+    if load_profile is None:
+        raise ValueError(f"No runtime load mapping for household {household_id}")
+    household.base_load_source_household_id = str(load_profile[0])
+    household.base_load_profile_date = str(load_profile[1])
+
+    for ev_num in (1, 2):
+        ev_profile = cursor.execute(
+            """
+            SELECT veh_id, date, work_day
+            FROM psrc_runtime_profiles
+            WHERE ev_num = ? AND household_id = ?
+            """,
+            (ev_num, household_id),
+        ).fetchone()
+        if ev_profile is None:
+            raise ValueError(
+                f"No runtime EV{ev_num} profile mapping for household {household_id}"
+            )
+        setattr(household, f"ev{ev_num}_veh_id", str(ev_profile[0]))
+        setattr(household, f"ev{ev_num}_profile_date", str(ev_profile[1]))
+        setattr(household, f"ev{ev_num}_work_day", bool(ev_profile[2]))
 
 
 def _format_duration(seconds: float) -> str:
@@ -92,10 +129,10 @@ def _run_household_worker(
         for t in range(start_time, sim.num_timesteps + 1):
             if controller.name in {
                 "mpc_single_step",
-                "mpc_multi_step",
-                "mpc_multi_step_recursive",
                 "mpc_multi_model",
                 "mpc_multi_model_recursive",
+                "mpc_long_single_step",
+                "mpc_long_multi_model",
             } and (t == start_time or t % 8 == 0 or t == sim.num_timesteps) and verbose_logging:
                 print(
                     f"{controller.name}: household {household_id}, timestep {t}/{sim.num_timesteps}",
@@ -169,10 +206,12 @@ class Simulation:
             "sell_price",
             "ev1_at_home",
             "ev1_at_charging_station",
+            "ev1_status",
             "ev1_buy_price",
             "ev1_max_charge",
             "ev2_at_home",
             "ev2_at_charging_station",
+            "ev2_status",
             "ev2_buy_price",
             "ev2_max_charge",
         ]
@@ -389,6 +428,20 @@ class Simulation:
             measurements=self.env_inputs
         )
 
+        _load_runtime_model_assignments(
+            self.sqlite_cursor,
+            household_id,
+            household,
+        )
+        if household.has_pv:
+            pv_profile = self.sqlite_cursor.execute(
+                "SELECT date FROM runtime_pv_profiles WHERE household_id = ?",
+                (household_id,),
+            ).fetchone()
+            if pv_profile is None:
+                raise ValueError(f"No runtime PV date mapping for household {household_id}")
+            household.pv_profile_date = str(pv_profile[0])
+
         # household gets access to prices over day 
         household.buy_price_day_profile = self.household_profiles["buy_price"]
         household.sell_price_day_profile = self.household_profiles["sell_price"]
@@ -461,6 +514,7 @@ class Simulation:
         # update ev1
         if ev1:
             ev1.load = profiles["ev1_load"][profile_time_index]
+            ev1.status = int(profiles["ev1_status"][profile_time_index])
             ev1.at_home = profiles["ev1_at_home"][profile_time_index] > 0
             ev1.at_charging_station = profiles["ev1_at_charging_station"][profile_time_index] > 0
             ev1.buy_price = profiles["ev1_buy_price"][profile_time_index]
@@ -469,6 +523,7 @@ class Simulation:
         # update ev2
         if ev2:
             ev2.load = profiles["ev2_load"][profile_time_index]
+            ev2.status = int(profiles["ev2_status"][profile_time_index])
             ev2.at_home = profiles["ev2_at_home"][profile_time_index] > 0
             ev2.at_charging_station = profiles["ev2_at_charging_station"][profile_time_index] > 0
             ev2.buy_price = profiles["ev2_buy_price"][profile_time_index]

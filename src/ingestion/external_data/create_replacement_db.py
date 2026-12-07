@@ -1,6 +1,6 @@
 
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 import math
 from pathlib import Path
 import random
@@ -11,8 +11,7 @@ SOURCE_ORIGINAL_DB = SQLITE_DIR / "source_original.db"
 SOURCE_RUNTIME_DB = SQLITE_DIR / "source_runtime.db"
 CH_LOADS_DB = SQLITE_DIR / "staging" / "CH_loads.db"
 DE_PV_DB = SQLITE_DIR / "staging" / "DE_pv_gen.db"
-EV1_DB = SQLITE_DIR / "staging" / "VISTA_ev1_status.db"
-EV2_DB = SQLITE_DIR / "staging" / "VISTA_ev2_status.db"
+PSRC_DB = SQLITE_DIR / "staging" / "PSRC_ev_status.db"
 
 TIME_SERIES_TABLES_TO_REPLACE = (
     "base_load",
@@ -27,12 +26,24 @@ TIME_SERIES_TABLES_TO_REPLACE = (
     "ev2_at_home",
     "ev1_at_charging_station",
     "ev2_at_charging_station",
+    "ev1_status",
+    "ev2_status",
+    "runtime_load_profiles",
+    "runtime_pv_profiles",
+    "psrc_runtime_profiles",
 )
 
 N_PLAYERS = 250
 N_PERIODS = 96
 PERIOD_HOURS = 0.25
-
+LOAD_CP_ALLOWED_RANGES = {
+    3.45: (2.3, 3.45),
+    6.9: (3.45, 6.9),
+    10.35: (6.9, 10.35),
+}
+RUNTIME_LOAD_SOURCE_COUNT = 10
+RUNTIME_LOAD_DAYS_PER_SOURCE = 25
+RUNTIME_LOAD_RANDOM_SEED = 42
 
 def copy_source_original_db() -> None:
     """Rebuild source_runtime.db from source_original.db before replacing runtime data."""
@@ -59,26 +70,147 @@ def copy_source_original_db() -> None:
         src.close()
         dst.close()
 
+def load_pool_by_cp(
+    ch_conn: sqlite3.Connection,
+    initial_cps: dict[int, float],
+    *,
+    random_seed: int = RUNTIME_LOAD_RANDOM_SEED,
+) -> dict[float, list[tuple[str, str]]]:
+    """Choose 25 recent CP-compatible days from each of 10 runtime candidates."""
+    target_counts = Counter(float(cp) for cp in initial_cps.values())
+    cp_values = sorted(LOAD_CP_ALLOWED_RANGES)
+    if set(target_counts) - set(cp_values):
+        raise ValueError(
+            f"Unsupported initial CP values: {sorted(set(target_counts) - set(cp_values))}"
+        )
+    if sum(target_counts.values()) != N_PLAYERS:
+        raise ValueError(f"Expected {N_PLAYERS} initial CP values")
 
-def load_pool_by_cp() -> dict[float, list[tuple[str, str]]]:
-    """cp -> [(household_id, date)] sorted by household_id."""
-    conn = sqlite3.connect(CH_LOADS_DB)
-    try:
-        rows = conn.execute("SELECT init_cp, household_id, date FROM runtime_pool_by_cp").fetchall()
-    finally:
-        conn.close()
-    pool: dict[float, list[tuple[str, str]]] = defaultdict(list)
-    for cp, household_id, date in rows:
-        pool[float(cp)].append((household_id, date))
-    for entries in pool.values():
-        entries.sort(key=lambda e: (int(e[0]), e[1]))
-    return dict(pool)
+    source_ids = [
+        str(row[0])
+        for row in ch_conn.execute(
+            "SELECT DISTINCT household_id FROM runtime_pool_by_cp ORDER BY household_id"
+        )
+    ]
+    if len(source_ids) < RUNTIME_LOAD_SOURCE_COUNT:
+        raise RuntimeError(
+            f"Found {len(source_ids)} CH runtime source households; "
+            f"need {RUNTIME_LOAD_SOURCE_COUNT}"
+        )
 
+    dates_by_source: dict[str, dict[float, list[str]]] = {}
+    for source_id in source_ids:
+        dates_by_cp = {cp: [] for cp in cp_values}
+        rows = ch_conn.execute(
+            """
+            SELECT date, max_load
+            FROM base_load_pool
+            WHERE household_id = ?
+            ORDER BY date DESC
+            """,
+            (source_id,),
+        )
+        for date, max_load in rows:
+            load = float(max_load)
+            for cp, (minimum, maximum) in LOAD_CP_ALLOWED_RANGES.items():
+                if minimum < load <= maximum:
+                    dates_by_cp[cp].append(str(date))
+                    break
+        dates_by_source[source_id] = dates_by_cp
+
+    randomizer = random.Random(random_seed)
+    randomizer.shuffle(source_ids)
+    target_by_cp = {cp: target_counts.get(cp, 0) for cp in cp_values}
+
+    # Track the first two CP totals; the third follows from 25 days per source.
+    states: dict[tuple[int, int, int], list[tuple[str, tuple[int, int, int]]]] = {
+        (0, 0, 0): []
+    }
+    target_state = (
+        RUNTIME_LOAD_SOURCE_COUNT,
+        target_by_cp[cp_values[0]],
+        target_by_cp[cp_values[1]],
+    )
+    selected_sources = None
+    for source_id in source_ids:
+        capacities = [
+            min(RUNTIME_LOAD_DAYS_PER_SOURCE, len(dates_by_source[source_id][cp]))
+            for cp in cp_values
+        ]
+        allocations = []
+        for first_count in range(
+            min(capacities[0], target_by_cp[cp_values[0]]) + 1
+        ):
+            for second_count in range(
+                min(
+                    capacities[1],
+                    target_by_cp[cp_values[1]],
+                    RUNTIME_LOAD_DAYS_PER_SOURCE - first_count,
+                )
+                + 1
+            ):
+                third_count = (
+                    RUNTIME_LOAD_DAYS_PER_SOURCE - first_count - second_count
+                )
+                if 0 <= third_count <= min(
+                    capacities[2], target_by_cp[cp_values[2]]
+                ):
+                    allocations.append(
+                        (first_count, second_count, third_count)
+                    )
+
+        additions: dict[
+            tuple[int, int, int], list[tuple[str, tuple[int, int, int]]]
+        ] = {}
+        for (source_count, first_total, second_total), chosen in list(states.items()):
+            if source_count == RUNTIME_LOAD_SOURCE_COUNT:
+                continue
+            for allocation in allocations:
+                next_count = source_count + 1
+                next_first = first_total + allocation[0]
+                next_second = second_total + allocation[1]
+                next_third = (
+                    next_count * RUNTIME_LOAD_DAYS_PER_SOURCE
+                    - next_first
+                    - next_second
+                )
+                if (
+                    next_first <= target_by_cp[cp_values[0]]
+                    and next_second <= target_by_cp[cp_values[1]]
+                    and next_third <= target_by_cp[cp_values[2]]
+                ):
+                    key = (next_count, next_first, next_second)
+                    if key not in states and key not in additions:
+                        additions[key] = chosen + [(source_id, allocation)]
+        states.update(additions)
+        if target_state in states:
+            selected_sources = states[target_state]
+            break
+
+    if selected_sources is None:
+        raise RuntimeError(
+            "Could not select 10 CH source households with 25 valid days each "
+            f"while preserving CP counts {dict(target_by_cp)}"
+        )
+
+    pool: dict[float, list[tuple[str, str]]] = {
+        cp: [] for cp in cp_values
+    }
+    for source_id, allocation in selected_sources:
+        for cp, count in zip(cp_values, allocation):
+            pool[cp].extend(
+                (source_id, date)
+                for date in dates_by_source[source_id][cp][:count]
+            )
+    for cp, entries in pool.items():
+        if len(entries) != target_by_cp[cp]:
+            raise RuntimeError(f"Selected {len(entries)} CH profiles for CP {cp}")
+        randomizer.shuffle(entries)
+    return pool
 
 def read_initial_cps(conn: sqlite3.Connection) -> dict[int, float]:
     rows = conn.execute("SELECT household_id, initial_cp FROM initial_cp").fetchall()
     return {int(pid): float(cp) for pid, cp in rows}
-
 
 def read_ch_day(ch_conn: sqlite3.Connection, ch_household_id: str, date: str) -> list[float]:
     # CH player ids are numeric strings used as column names
@@ -92,7 +224,6 @@ def read_ch_day(ch_conn: sqlite3.Connection, ch_household_id: str, date: str) ->
         raise ValueError(f"{ch_household_id} {date}: expected {N_PERIODS} rows, got {len(rows)}")
     return [r[0] for r in rows]
 
-
 def ensure_base_load_table(conn: sqlite3.Connection) -> None:
     columns = ",\n  ".join(f'"{i}" REAL' for i in range(1, N_PLAYERS + 1))
     conn.execute(f'CREATE TABLE IF NOT EXISTS "base_load" (\n"period" INTEGER,\n  {columns}\n)')
@@ -102,17 +233,34 @@ def ensure_base_load_table(conn: sqlite3.Connection) -> None:
             [(p,) for p in range(1, N_PERIODS + 1)],
         )
 
-
 def replace_base_load() -> None:
-    pool = load_pool_by_cp()
     next_idx: dict[float, int] = defaultdict(int)
 
     conn = sqlite3.connect(SOURCE_RUNTIME_DB)
     ch_conn = sqlite3.connect(CH_LOADS_DB)
     try:
         initial_cps = read_initial_cps(conn)
+        pool = load_pool_by_cp(ch_conn, initial_cps)
         ensure_base_load_table(conn)
+        conn.execute("DROP TABLE IF EXISTS runtime_load_profiles")
+        conn.execute("""
+            CREATE TABLE runtime_load_profiles (
+                household_id INTEGER PRIMARY KEY,
+                source_household_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                init_cp REAL NOT NULL,
+                UNIQUE (source_household_id, date)
+            )
+        """)
 
+        selected_source_ids = {
+            source_id for entries in pool.values() for source_id, _ in entries
+        }
+        print(
+            f"Selected {RUNTIME_LOAD_DAYS_PER_SOURCE} days from each of "
+            f"{len(selected_source_ids)} CH households, preserving CP quotas"
+        )
+        mapping_rows = []
         for household_id in range(1, N_PLAYERS + 1):
             cp = initial_cps[household_id]
             idx = next_idx[cp]
@@ -126,12 +274,25 @@ def replace_base_load() -> None:
                 f'UPDATE "base_load" SET "{household_id}" = ? WHERE period = ?',
                 [(v, p) for p, v in enumerate(values, start=1)],
             )
+            mapping_rows.append(
+                (household_id, ch_household_id, date, cp)
+            )
             print(f"player {household_id:3d} (cp {cp}) <- CH {ch_household_id} {date}")
+        conn.executemany(
+            """
+            INSERT INTO runtime_load_profiles
+                (household_id, source_household_id, date, init_cp)
+            VALUES (?, ?, ?, ?)
+            """,
+            mapping_rows,
+        )
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
         ch_conn.close()
-
 
 def replace_pv_gen() -> None:
     """Create pv_gen and populate PV players from the external runtime pool."""
@@ -174,8 +335,18 @@ def replace_pv_gen() -> None:
                 for period in range(1, N_PERIODS + 1)
             ],
         )
+        conn.execute("DROP TABLE IF EXISTS runtime_pv_profiles")
+        conn.execute("""
+            CREATE TABLE runtime_pv_profiles (
+                household_id INTEGER PRIMARY KEY,
+                source_household_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                shift_periods INTEGER NOT NULL
+            )
+        """)
 
         # cycle through the pool again once all days are used
+        mapping_rows = []
         for i, (household_id, total_orig) in enumerate(targets):
             src_id, date, total_new, shift_periods = pool[i % len(pool)]
             if not src_id.replace("_", "").isalnum():
@@ -205,393 +376,306 @@ def replace_pv_gen() -> None:
                     for period in range(1, N_PERIODS + 1)
                 ],
             )
+            mapping_rows.append(
+                (int(household_id), str(src_id), str(date), shift)
+            )
             print(
                 f"pv player {household_id:3d} <- DE {src_id} {date} "
                 f"(shift {shift:+d}, x{factor:.3f})"
             )
+        conn.executemany(
+            """
+            INSERT INTO runtime_pv_profiles
+                (household_id, source_household_id, date, shift_periods)
+            VALUES (?, ?, ?, ?)
+            """,
+            mapping_rows,
+        )
         conn.commit()
     finally:
         conn.close()
         de_conn.close()
         orig_conn.close()
 
-
-def replace_ev1_status() -> None:
-    """Fill source_runtime EV1 players, prioritizing people from shared households."""
-    conn = sqlite3.connect(SOURCE_RUNTIME_DB)
-    ev1_conn = sqlite3.connect(EV1_DB)
-    try:
-        selected = _select_ev1_runtime_profiles(ev1_conn)
-
-        for household_id, (source_id, hhid) in enumerate(selected, start=1):
-            rows = ev1_conn.execute(
-                f'SELECT "{source_id}" FROM ev1_status ORDER BY period'
-            ).fetchall()
-            if len(rows) != N_PERIODS:
-                raise ValueError(f"EV1 profile {source_id}: expected {N_PERIODS} rows, got {len(rows)}")
-            conn.executemany(
-                f'UPDATE "ev1_status" SET "{household_id}" = ? WHERE period = ?',
-                [(row[0], period) for period, row in enumerate(rows, start=1)],
-            )
-            print(f"EV1 player {household_id:3d} <- {source_id} (HHID {hhid})")
-        conn.commit()
-    finally:
-        conn.close()
-        ev1_conn.close()
-
-
-def _select_ev1_runtime_profiles(
-    ev1_conn: sqlite3.Connection,
-) -> list[tuple[str, str]]:
-    profile_ids = [
-        row[1] for row in ev1_conn.execute('PRAGMA table_info("ev1_status")')
-    ][1:]
-    persons = dict(ev1_conn.execute("SELECT persid, HHID FROM ev1_persons"))
-    shared_ids = {
-        persid
-        for (persid,) in ev1_conn.execute(
-            "SELECT persid FROM ev1_persons "
-            "WHERE HHID IN ("
-            "SELECT HHID FROM ev1_persons GROUP BY HHID "
-            "HAVING COUNT(DISTINCT persid) > 1)"
-        )
-    }
-
-    preferred = [pid for pid in profile_ids if persons.get(pid) and pid in shared_ids]
-    remaining = [pid for pid in profile_ids if pid not in shared_ids]
-    rng = random.Random(42)
-    rng.shuffle(preferred)
-    rng.shuffle(remaining)
-    selected_ids = (preferred + remaining)[:N_PLAYERS]
-    if len(selected_ids) != N_PLAYERS:
-        raise RuntimeError(
-            f"Found {len(selected_ids)} EV1 profiles, need {N_PLAYERS}"
-        )
-    return [(persid, persons[persid]) for persid in selected_ids]
-
-
-def replace_ev2_status() -> None:
-    """Fill runtime EV2 players with random profiles from distinct households."""
-    conn = sqlite3.connect(SOURCE_RUNTIME_DB)
-    ev2_conn = sqlite3.connect(EV2_DB)
-    try:
-        candidates = ev2_conn.execute(
-            "SELECT persid, HHID FROM ev2_persons ORDER BY persid"
-        ).fetchall()
-        random.Random(42).shuffle(candidates)
-        selected = []
-        used_hhids = set()
-        for persid, hhid in candidates:
-            if hhid not in used_hhids:
-                selected.append((persid, hhid))
-                used_hhids.add(hhid)
-            if len(selected) == N_PLAYERS:
-                break
-        if len(selected) != N_PLAYERS:
-            raise RuntimeError(f"Found only {len(selected)} unique EV2 households, need {N_PLAYERS}")
-
-        conn.execute("DROP TABLE IF EXISTS ev2_persons")
-        conn.execute(
-            "CREATE TABLE ev2_persons (household_id INTEGER PRIMARY KEY, persid TEXT, HHID TEXT UNIQUE)"
-        )
-        for household_id, (persid, hhid) in enumerate(selected, start=1):
-            rows = ev2_conn.execute(
-                "SELECT period, status FROM ev2_status WHERE persid = ? ORDER BY period",
-                (persid,),
-            ).fetchall()
-            if len(rows) != N_PERIODS:
-                raise ValueError(f"EV2 profile {persid}: expected {N_PERIODS} periods, got {len(rows)}")
-            conn.executemany(
-                f'UPDATE "ev2_status" SET "{household_id}" = ? WHERE period = ?',
-                [(status, period) for period, status in rows],
-            )
-            conn.execute(
-                "INSERT INTO ev2_persons (household_id, persid, HHID) VALUES (?, ?, ?)",
-                (household_id, persid, hhid),
-            )
-            print(f"EV2 player {household_id:3d} <- {persid} (HHID {hhid})")
-        conn.commit()
-    finally:
-        conn.close()
-        ev2_conn.close()
-
-
-def _replace_ev_availability(
-    status_table: str,
-    at_home_table: str,
-    at_station_table: str,
-    station_status: int | None,
-) -> None:
-    conn = sqlite3.connect(SOURCE_RUNTIME_DB)
-    try:
-        columns = [
-            row[1]
-            for row in conn.execute(f'PRAGMA table_info("{status_table}")')
-        ]
-        if not columns or columns[0] != "period":
-            raise ValueError(f"{status_table} must have period as its first column")
-
-        profile_columns = columns[1:]
-        expected_profile_columns = [str(household_id) for household_id in range(1, N_PLAYERS + 1)]
-        if profile_columns != expected_profile_columns:
-            raise ValueError(
-                f"{status_table}: expected household columns 1..{N_PLAYERS}"
-            )
-
-        quoted_profiles = ", ".join(f'"{column}"' for column in profile_columns)
-        rows = conn.execute(
-            f'SELECT "period", {quoted_profiles} FROM "{status_table}" ORDER BY "period"'
-        ).fetchall()
-        if len(rows) != N_PERIODS or [row[0] for row in rows] != list(
-            range(1, N_PERIODS + 1)
-        ):
-            raise ValueError(
-                f"{status_table}: expected periods 1..{N_PERIODS}, "
-                f"found {len(rows)} rows"
-            )
-
-        valid_statuses = {0, 1, 2}
-        for row in rows:
-            invalid_values = {
-                value for value in row[1:] if value is None or value not in valid_statuses
-            }
-            if invalid_values:
-                raise ValueError(
-                    f"{status_table} contains invalid status values: "
-                    f"{sorted(invalid_values, key=str)}"
-                )
-
-        def create_availability_table(table_name: str, values: list[tuple]) -> None:
-            conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-            profile_definitions = ", ".join(
-                f'"{column}" INTEGER' for column in profile_columns
-            )
-            conn.execute(
-                f'CREATE TABLE "{table_name}" '
-                f'("period" INTEGER PRIMARY KEY, {profile_definitions})'
-            )
-            conn.executemany(
-                f'INSERT INTO "{table_name}" '
-                f'("period", {quoted_profiles}) '
-                f'VALUES ({", ".join("?" for _ in range(N_PLAYERS + 1))})',
-                values,
-            )
-
-        home_rows = [
-            (row[0], *(int(status == 0) for status in row[1:]))
-            for row in rows
-        ]
-        if station_status is None:
-            station_rows = [
-                (row[0], *([0] * N_PLAYERS))
-                for row in rows
-            ]
-        else:
-            station_rows = [
-                (row[0], *(int(status == station_status) for status in row[1:]))
-                for row in rows
-            ]
-
-        conn.execute("BEGIN")
-        create_availability_table(at_home_table, home_rows)
-        create_availability_table(at_station_table, station_rows)
-        conn.commit()
-        print(f"Created {at_home_table} and {at_station_table} from {status_table}")
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def replace_ev1_availability() -> None:
-    """Derive EV1 home and charging-station profiles from EV1 status."""
-    _replace_ev_availability(
-        status_table="ev1_status",
-        at_home_table="ev1_at_home",
-        at_station_table="ev1_at_charging_station",
-        station_status=2,
-    )
-
-
-def replace_ev2_availability() -> None:
-    """Derive EV2 home profiles; EV2 has no charging-station availability."""
-    _replace_ev_availability(
-        status_table="ev2_status",
-        at_home_table="ev2_at_home",
-        at_station_table="ev2_at_charging_station",
-        station_status=None,
-    )
-
-
-def _replace_ev_load(
-    ev_num: int,
-    source_db_path: Path,
-    assignments: list[tuple[int, str]],
-    wide_status: bool,
-) -> None:
-    conn = sqlite3.connect(SOURCE_RUNTIME_DB)
-    source_conn = sqlite3.connect(source_db_path)
-    try:
-        status_table = f"ev{ev_num}_status"
-        ev_table = f"ev{ev_num}"
-        distance_table = f"ev{ev_num}_distances"
-        status_columns = [
-            row[1] for row in conn.execute(f'PRAGMA table_info("{status_table}")')
-        ]
-        expected_columns = ["period"] + [
-            str(household_id) for household_id in range(1, N_PLAYERS + 1)
-        ]
-        if status_columns != expected_columns:
-            raise ValueError(
-                f"{status_table}: expected household columns 1..{N_PLAYERS}"
-            )
-        if len(assignments) != N_PLAYERS or [
-            household_id for household_id, _ in assignments
-        ] != list(range(1, N_PLAYERS + 1)):
-            raise ValueError(f"EV{ev_num} profile mapping must contain players 1..{N_PLAYERS}")
-
-        rate_rows = conn.execute(
-            f'SELECT household_id, consumption_per_km FROM "{ev_table}" ORDER BY household_id'
-        ).fetchall()
-        consumption_by_player = {
-            int(household_id): float(consumption_per_km)
-            for household_id, consumption_per_km in rate_rows
-        }
-        if set(consumption_by_player) != set(range(1, N_PLAYERS + 1)):
-            raise ValueError(f"{ev_table} must contain players 1..{N_PLAYERS}")
-
-        profile_loads: dict[int, list[float]] = {}
-        status_player_columns = ", ".join(
-            f'"{household_id}"' for household_id in range(1, N_PLAYERS + 1)
-        )
-        runtime_status_rows = conn.execute(
-            f'SELECT "period", {status_player_columns} '
-            f'FROM "{status_table}" ORDER BY "period"'
-        ).fetchall()
-        if len(runtime_status_rows) != N_PERIODS or [
-            row[0] for row in runtime_status_rows
-        ] != list(range(1, N_PERIODS + 1)):
-            raise ValueError(f"{status_table}: expected periods 1..{N_PERIODS}")
-        runtime_status_by_player = {
-            household_id: [row[household_id] for row in runtime_status_rows]
-            for household_id in range(1, N_PLAYERS + 1)
-        }
-
-        for household_id, persid in assignments:
-            if wide_status:
-                if not persid.replace("_", "").isalnum():
-                    raise ValueError(f"Invalid EV1 profile id: {persid}")
-                source_rows = source_conn.execute(
-                    f'SELECT "{persid}" FROM "{status_table}" ORDER BY "period"'
-                ).fetchall()
-            else:
-                source_rows = source_conn.execute(
-                    f'SELECT "status" FROM "{status_table}" '
-                    'WHERE "persid" = ? ORDER BY "period"',
-                    (persid,),
-                ).fetchall()
-
-            source_status = [row[0] for row in source_rows]
-            if len(source_status) != N_PERIODS:
-                raise ValueError(
-                    f"EV{ev_num} profile {persid}: expected {N_PERIODS} status rows, "
-                    f"got {len(source_status)}"
-                )
-            if source_status != runtime_status_by_player[household_id]:
-                raise ValueError(
-                    f"EV{ev_num} status profile for player {household_id} does not match "
-                    f"VISTA profile {persid}"
-                )
-            if any(status not in (0, 1, 2) for status in source_status):
-                raise ValueError(f"EV{ev_num} profile {persid} has invalid status values")
-
-            distance_rows = source_conn.execute(
-                f'SELECT "distance" FROM "{distance_table}" '
-                'WHERE "persid" = ? ORDER BY "trip_no"',
-                (persid,),
-            ).fetchall()
-            if any(distance is None or not math.isfinite(float(distance)) or distance < 0
-                   for (distance,) in distance_rows):
-                raise ValueError(f"EV{ev_num} profile {persid} has invalid distances")
-            if any(status == 1 for status in source_status) and not distance_rows:
-                raise ValueError(
-                    f"EV{ev_num} profile {persid} has driving periods but no distances"
-                )
-
-            driving_periods = sum(status == 1 for status in source_status)
-            total_distance_km = sum(float(row[0]) for row in distance_rows)
-            consumption_per_km = consumption_by_player[household_id]
-            if not math.isfinite(consumption_per_km) or consumption_per_km < 0:
-                raise ValueError(
-                    f"EV{ev_num} player {household_id} has invalid consumption_per_km"
-                )
-            power_kw = (
-                total_distance_km * consumption_per_km / 1000
-                / (driving_periods * PERIOD_HOURS)
-                if driving_periods
-                else 0.0
-            )
-            profile_loads[household_id] = [
-                power_kw if status == 1 else 0.0 for status in source_status
-            ]
-
-        profile_definitions = ", ".join(
-            f'"{household_id}" REAL' for household_id in range(1, N_PLAYERS + 1)
-        )
-        conn.execute("BEGIN")
-        conn.execute(f'DROP TABLE IF EXISTS "ev{ev_num}_load"')
-        conn.execute(
-            f'CREATE TABLE "ev{ev_num}_load" '
-            f'("period" INTEGER PRIMARY KEY, {profile_definitions})'
-        )
-        placeholders = ", ".join("?" for _ in range(N_PLAYERS + 1))
-        conn.executemany(
-            f'INSERT INTO "ev{ev_num}_load" VALUES ({placeholders})',
-            [
-                (
-                    period,
-                    *(profile_loads[household_id][period - 1]
-                      for household_id in range(1, N_PLAYERS + 1)),
-                )
-                for period in range(1, N_PERIODS + 1)
-            ],
-        )
-        conn.commit()
-        print(f"Created ev{ev_num}_load from VISTA distances and EV consumption rates")
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-        source_conn.close()
-
-
-def replace_ev1_load() -> None:
-    """Create EV1 driving load evenly across each selected profile's driving periods."""
-    ev1_conn = sqlite3.connect(EV1_DB)
-    try:
-        selected = _select_ev1_runtime_profiles(ev1_conn)
-    finally:
-        ev1_conn.close()
-    assignments = [
-        (household_id, persid)
-        for household_id, (persid, _) in enumerate(selected, start=1)
+def _select_psrc_runtime_profiles(
+    psrc_conn: sqlite3.Connection,
+    *,
+    random_seed: int = 42,
+) -> dict[int, list[tuple[str, str]]]:
+    candidates = [
+        row[0]
+        for row in psrc_conn.execute("""
+            SELECT veh_id
+            FROM ev_metadata
+            GROUP BY veh_id
+            HAVING COUNT(*) >= 180
+            ORDER BY veh_id
+        """)
     ]
-    _replace_ev_load(1, EV1_DB, assignments, wide_status=True)
+    required_vehicles = 20
+    if len(candidates) < required_vehicles:
+        raise RuntimeError(
+            f"Found {len(candidates)} PSRC vehicles with at least 180 days; "
+            f"need {required_vehicles}"
+        )
 
+    rng = random.Random(random_seed)
+    selected_vehicles = rng.sample(candidates, required_vehicles)
+    profiles_by_ev: dict[int, list[tuple[str, str]]] = {}
+    for ev_num, vehicles in (
+        (1, selected_vehicles[:10]),
+        (2, selected_vehicles[10:]),
+    ):
+        profiles: list[tuple[str, str]] = []
+        for veh_id in vehicles:
+            dates = [
+                row[0]
+                for row in psrc_conn.execute(
+                    """
+                    SELECT date
+                    FROM ev_metadata
+                    WHERE veh_id = ?
+                    ORDER BY date DESC
+                    LIMIT 25
+                    """,
+                    (veh_id,),
+                )
+            ]
+            if len(dates) != 25:
+                raise RuntimeError(
+                    f"PSRC vehicle {veh_id} has only {len(dates)} days; need 25"
+                )
+            profiles.extend((str(veh_id), str(date)) for date in dates)
+        rng.shuffle(profiles)
+        profiles_by_ev[ev_num] = profiles
+    return profiles_by_ev
 
-def replace_ev2_load() -> None:
-    """Create EV2 driving load evenly across each selected profile's driving periods."""
-    with sqlite3.connect(SOURCE_RUNTIME_DB) as conn:
-        assignments = [
-            (int(household_id), str(persid))
-            for household_id, persid in conn.execute(
-                'SELECT "household_id", "persid" FROM "ev2_persons" ORDER BY "household_id"'
+def _read_psrc_day(
+    psrc_conn: sqlite3.Connection,
+    veh_id: str,
+    date: str,
+) -> tuple[list[int], list[int], float, bool]:
+    status_rows = psrc_conn.execute(
+        """
+        SELECT period, status
+        FROM ev_status
+        WHERE veh_id = ? AND date = ?
+        ORDER BY period
+        """,
+        (veh_id, date),
+    ).fetchall()
+    if [row[0] for row in status_rows] != list(range(1, N_PERIODS + 1)):
+        raise ValueError(f"PSRC {veh_id} {date}: expected 96 ordered status periods")
+    status = [int(row[1]) for row in status_rows]
+    if any(value not in (0, 1, 2) for value in status):
+        raise ValueError(f"PSRC {veh_id} {date}: invalid status value")
+
+    metadata_row = psrc_conn.execute(
+        "SELECT work_day FROM ev_metadata WHERE veh_id = ? AND date = ?",
+        (veh_id, date),
+    ).fetchone()
+    if metadata_row is None:
+        raise ValueError(f"PSRC metadata missing for {veh_id} {date}")
+    work_day = bool(metadata_row[0])
+
+    station_rows = psrc_conn.execute(
+        """
+        SELECT period, at_charging_station
+        FROM ev_at_charging_station
+        WHERE veh_id = ? AND date = ?
+        ORDER BY period
+        """,
+        (veh_id, date),
+    ).fetchall()
+    if work_day:
+        if [row[0] for row in station_rows] != list(range(1, N_PERIODS + 1)):
+            raise ValueError(
+                f"PSRC work-day {veh_id} {date}: expected 96 charging-station periods"
             )
-        ]
-    _replace_ev_load(2, EV2_DB, assignments, wide_status=False)
+        at_station = [int(row[1]) for row in station_rows]
+    else:
+        if station_rows:
+            raise ValueError(
+                f"PSRC non-work-day {veh_id} {date} has charging-station rows"
+            )
+        at_station = [0] * N_PERIODS
+    if any(value not in (0, 1) for value in at_station):
+        raise ValueError(f"PSRC {veh_id} {date}: invalid charging-station flag")
+    if any(station and value != 2 for station, value in zip(at_station, status)):
+        raise ValueError(
+            f"PSRC {veh_id} {date}: charging station is marked while not parked"
+        )
 
+    distance_row = psrc_conn.execute(
+        """
+        SELECT SUM(dist_km)
+        FROM ev_distances
+        WHERE veh_id = ? AND date = ?
+        """,
+        (veh_id, date),
+    ).fetchone()
+    if distance_row is None or distance_row[0] is None:
+        raise ValueError(f"PSRC trip distances missing for {veh_id} {date}")
+    total_distance = float(distance_row[0])
+    if not math.isfinite(total_distance) or total_distance < 0:
+        raise ValueError(f"PSRC {veh_id} {date}: invalid total trip distance")
+    return status, at_station, total_distance, work_day
+
+def _write_runtime_profile_table(
+    conn: sqlite3.Connection,
+    table_name: str,
+    profiles: dict[int, list[int | float]],
+    *,
+    sql_type: str,
+) -> None:
+    if set(profiles) != set(range(1, N_PLAYERS + 1)):
+        raise ValueError(f"{table_name} must contain profiles for players 1..{N_PLAYERS}")
+    if any(len(values) != N_PERIODS for values in profiles.values()):
+        raise ValueError(f"{table_name} profiles must contain {N_PERIODS} periods")
+
+    profile_columns = [str(household_id) for household_id in range(1, N_PLAYERS + 1)]
+    definitions = ", ".join(f'"{column}" {sql_type}' for column in profile_columns)
+    selected_columns = ", ".join(f'"{column}"' for column in profile_columns)
+    placeholders = ", ".join("?" for _ in range(N_PLAYERS + 1))
+    conn.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+    conn.execute(
+        f'CREATE TABLE "{table_name}" '
+        f'("period" INTEGER PRIMARY KEY, {definitions})'
+    )
+    conn.executemany(
+        f'INSERT INTO "{table_name}" ("period", {selected_columns}) '
+        f'VALUES ({placeholders})',
+        [
+            (
+                period,
+                *(profiles[household_id][period - 1]
+                  for household_id in range(1, N_PLAYERS + 1)),
+            )
+            for period in range(1, N_PERIODS + 1)
+        ],
+    )
+
+def replace_psrc_runtime_profiles() -> None:
+    if not PSRC_DB.is_file():
+        raise FileNotFoundError(f"PSRC staging database not found: {PSRC_DB}")
+
+    conn = sqlite3.connect(SOURCE_RUNTIME_DB)
+    psrc_conn = sqlite3.connect(PSRC_DB)
+    try:
+        assignments = _select_psrc_runtime_profiles(psrc_conn)
+        conn.execute("DROP TABLE IF EXISTS psrc_runtime_profiles")
+        conn.execute("""
+            CREATE TABLE psrc_runtime_profiles (
+                ev_num INTEGER NOT NULL CHECK (ev_num IN (1, 2)),
+                household_id INTEGER NOT NULL,
+                veh_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                work_day INTEGER NOT NULL CHECK (work_day IN (0, 1)),
+                PRIMARY KEY (ev_num, household_id),
+                UNIQUE (ev_num, veh_id, date)
+            )
+        """)
+
+        for ev_num, source_profiles in assignments.items():
+            if len(source_profiles) != N_PLAYERS:
+                raise RuntimeError(
+                    f"PSRC EV{ev_num}: expected {N_PLAYERS} profiles, "
+                    f"got {len(source_profiles)}"
+                )
+            vehicle_table = f"ev{ev_num}"
+            consumption_by_player = {
+                int(household_id): float(consumption_per_km)
+                for household_id, consumption_per_km in conn.execute(
+                    f'SELECT household_id, consumption_per_km '
+                    f'FROM "{vehicle_table}" ORDER BY household_id'
+                )
+            }
+            if set(consumption_by_player) != set(range(1, N_PLAYERS + 1)):
+                raise ValueError(
+                    f"{vehicle_table} must contain consumption rates for players "
+                    f"1..{N_PLAYERS}"
+                )
+
+            status_by_player: dict[int, list[int]] = {}
+            station_by_player: dict[int, list[int]] = {}
+            load_by_player: dict[int, list[float]] = {}
+            mapping_rows = []
+            for household_id, (veh_id, date) in enumerate(source_profiles, start=1):
+                status, at_station, total_distance, work_day = _read_psrc_day(
+                    psrc_conn, veh_id, date
+                )
+                consumption_per_km = consumption_by_player[household_id]
+                if not math.isfinite(consumption_per_km) or consumption_per_km < 0:
+                    raise ValueError(
+                        f"EV{ev_num} player {household_id} has invalid "
+                        "consumption_per_km"
+                    )
+
+                driving_periods = sum(value == 1 for value in status)
+                if driving_periods == 0 and total_distance > 0:
+                    raise ValueError(
+                        f"PSRC {veh_id} {date} has distance but no driving periods"
+                    )
+                driving_power = (
+                    total_distance * consumption_per_km / 1000
+                    / (driving_periods * PERIOD_HOURS)
+                    if driving_periods
+                    else 0.0
+                )
+
+                status_by_player[household_id] = status
+                station_by_player[household_id] = at_station
+                load_by_player[household_id] = [
+                    driving_power if value == 1 else 0.0 for value in status
+                ]
+                mapping_rows.append(
+                    (ev_num, household_id, veh_id, date, int(work_day))
+                )
+
+            _write_runtime_profile_table(
+                conn, f"ev{ev_num}_status", status_by_player, sql_type="INTEGER"
+            )
+            _write_runtime_profile_table(
+                conn,
+                f"ev{ev_num}_at_home",
+                {
+                    household_id: [int(value == 0) for value in status]
+                    for household_id, status in status_by_player.items()
+                },
+                sql_type="INTEGER",
+            )
+            _write_runtime_profile_table(
+                conn,
+                f"ev{ev_num}_at_charging_station",
+                station_by_player,
+                sql_type="INTEGER",
+            )
+            _write_runtime_profile_table(
+                conn,
+                f"ev{ev_num}_load",
+                load_by_player,
+                sql_type="REAL",
+            )
+            conn.executemany(
+                """
+                INSERT INTO psrc_runtime_profiles
+                    (ev_num, household_id, veh_id, date, work_day)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                mapping_rows,
+            )
+
+        conn.commit()
+        print(
+            "Selected 20 PSRC vehicles with at least 180 days; "
+            "assigned 25 latest days per vehicle across EV1/EV2 runtime households"
+        )
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+        psrc_conn.close()
 
 def _replace_ev_max_charge(ev_num: int, has_station: bool) -> None:
     conn = sqlite3.connect(SOURCE_RUNTIME_DB)
@@ -718,16 +802,13 @@ def _replace_ev_max_charge(ev_num: int, has_station: bool) -> None:
     finally:
         conn.close()
 
-
 def replace_ev1_max_charge() -> None:
     """Use home charging limits and EV1 public-station rates by location."""
     _replace_ev_max_charge(1, has_station=True)
 
-
 def replace_ev2_max_charge() -> None:
-    """Use EV2 home charging limits; EV2 has no station charging."""
-    _replace_ev_max_charge(2, has_station=False)
-
+    """Use EV2 home and PSRC workplace-station charging limits."""
+    _replace_ev_max_charge(2, has_station=True)
 
 def _replace_ev_buy_price(ev_num: int, has_station: bool) -> None:
     conn = sqlite3.connect(SOURCE_RUNTIME_DB)
@@ -850,36 +931,24 @@ def _replace_ev_buy_price(ev_num: int, has_station: bool) -> None:
     finally:
         conn.close()
 
-
 def replace_ev1_buy_price() -> None:
     """Use household prices at home and each EV1's static station price."""
     _replace_ev_buy_price(1, has_station=True)
 
-
 def replace_ev2_buy_price() -> None:
-    """Use household prices at home; EV2 has no station tariff."""
-    _replace_ev_buy_price(2, has_station=False)
-
-
+    """Use household prices at home and EV2's configured station tariff."""
+    _replace_ev_buy_price(2, has_station=True)
 
 def main():
     print("Ingesting load profiles")
     copy_source_original_db()
     replace_base_load()
     replace_pv_gen()
-    replace_ev1_status()
-    replace_ev2_status()
-    replace_ev1_availability() # backwards comp
-    replace_ev2_availability() # backwards comp
-    replace_ev1_load()
-    replace_ev2_load()
+    replace_psrc_runtime_profiles()
     replace_ev1_max_charge()
     replace_ev2_max_charge()
     replace_ev1_buy_price()
     replace_ev2_buy_price()
-
-
-
 
 if __name__ == "__main__":
     main()

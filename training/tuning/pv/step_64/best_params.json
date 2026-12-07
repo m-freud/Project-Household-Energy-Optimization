@@ -1,12 +1,12 @@
 {
   "params": {
-    "n_estimators": 300,
+    "n_estimators": 100,
     "max_depth": 5,
     "learning_rate": 0.05
   },
   "horizon": 64,
-  "validation_direct_rmse": 0.001486812623347659,
-  "validation_pooled_rmse": 0.0015974670320949432,
+  "validation_direct_rmse": 0.105940940494664,
+  "validation_pooled_rmse": 0.1780399159890482,
   "evaluation_start_timesteps": [
     12,
     24

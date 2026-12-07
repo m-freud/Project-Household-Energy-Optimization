@@ -103,7 +103,7 @@ def test_recursive_rollout_reuses_prior_predictions_and_scores_days_equally():
     )
 
 
-def test_sweep_uses_validation_recursive_rmse_without_reading_test(
+def test_sweep_uses_validation_y1_rmse_without_reading_test(
     monkeypatch,
     tmp_path,
 ):
@@ -123,38 +123,22 @@ def test_sweep_uses_validation_recursive_rmse_without_reading_test(
         {"n_estimators": [10, 20], "max_depth": [2]}
     )
 
-    rollout_lengths = [96 - start for start in pred_hypam_sweep.FORECAST_START_TIMESTEPS]
-    expected_rmse = np.sqrt(
-        sum(
-            sum(step**2 for step in range(1, rollout_length + 1))
-            for rollout_length in rollout_lengths
-        )
-        / sum(rollout_lengths)
-    )
-    assert results["validation_recursive_rmse"].tolist() == [
-        expected_rmse,
-        2 * expected_rmse,
-    ]
-    assert results["validation_next_step_rmse"].tolist() == [1.0, 2.0]
-    assert results["forecast_start_timesteps"].tolist() == [
-        "12,24,36,48,60,72,84",
-        "12,24,36,48,60,72,84",
-    ]
+    assert results["validation_rmse"].tolist() == [1.0, 2.0]
+    assert results["validation_pooled_rmse"].tolist() == [1.0, 2.0]
     with (output_dir / "best_params.json").open() as file:
         best = json.load(file)
     assert best == {
         "params": {"n_estimators": 10, "max_depth": 2},
-        "validation_recursive_rmse": expected_rmse,
-        "validation_next_step_rmse": 1.0,
-        "forecast_start_timesteps": [12, 24, 36, 48, 60, 72, 84],
+        "validation_rmse": 1.0,
+        "validation_pooled_rmse": 1.0,
     }
     assert len(pd.read_csv(output_dir / "best_validation_profile_errors.csv")) == (
-        2 * sum(96 - start for start in pred_hypam_sweep.FORECAST_START_TIMESTEPS)
+        2 * 95
     )
     assert not (feature_root / "test").exists()
 
 
-def test_final_test_evaluation_refits_selected_model_on_train_and_validation(
+def test_final_test_evaluation_refits_y1_model_on_train_and_validation(
     monkeypatch,
     tmp_path,
 ):
@@ -168,8 +152,8 @@ def test_final_test_evaluation_refits_selected_model_on_train_and_validation(
         json.dump(
             {
                 "params": {"n_estimators": 20, "max_depth": 2},
-                "validation_recursive_rmse": 1.0,
-                "validation_next_step_rmse": 1.0,
+                "validation_rmse": 1.0,
+                "validation_pooled_rmse": 1.0,
             },
             file,
         )
@@ -183,21 +167,12 @@ def test_final_test_evaluation_refits_selected_model_on_train_and_validation(
 
     result = pred_hypam_sweep.evaluate_best_on_test()
 
-    rollout_lengths = [96 - start for start in pred_hypam_sweep.FORECAST_START_TIMESTEPS]
-    expected_rmse = 2 * np.sqrt(
-        sum(
-            sum(step**2 for step in range(1, rollout_length + 1))
-            for rollout_length in rollout_lengths
-        )
-        / sum(rollout_lengths)
-    )
     assert result["train_validation_rows"] == 2 * 2 * 95
     assert result["test_rows"] == 2 * 95
-    assert result["test_recursive_rmse"] == expected_rmse
-    assert result["test_next_step_rmse"] == 2.0
-    assert result["forecast_start_timesteps"] == [12, 24, 36, 48, 60, 72, 84]
+    assert result["test_rmse"] == 2.0
+    assert result["test_pooled_rmse"] == 2.0
     assert len(pd.read_csv(output_dir / "test_profile_errors.csv")) == (
-        2 * sum(rollout_lengths)
+        2 * 95
     )
 
 

@@ -15,12 +15,14 @@ from src.simulation.controllers.mpc.predictors.ml.shared_helpers._base_load impo
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-FEATURE_DIR = ROOT_DIR / "training" / "features" / "feature_parquets" / "load"
+FEATURE_DIR = (
+    ROOT_DIR / "training" / "features" / "feature_parquets" / "load" / "lateral"
+)
 LOAD_OUTPUT_DIR = Path(__file__).resolve().parent / "load"
-SINGLE_STEP_OUTPUT_DIR = LOAD_OUTPUT_DIR / "single_step"
-TARGET_COLUMN = "next_value"
-DIRECT_HORIZONS = (8, 16, 32, 64, 80)
-IDENTIFIER_COLUMNS = {"profile_id", "household_id", "date"}
+SINGLE_STEP_OUTPUT_DIR = LOAD_OUTPUT_DIR / "lateral" / "y1"
+TARGET_COLUMN = "y1"
+DIRECT_HORIZONS = (2, 4, 8, 16, 32, 64, 80)
+IDENTIFIER_COLUMNS = {"profile_id", "household_id", "date", "next_value"}
 TARGET_PATTERN = re.compile(r"y\d+")
 BASE_MODEL_PARAMS: dict[str, Any] = {
     "objective": "reg:squarederror",
@@ -31,6 +33,10 @@ LOAD_GRID_1 = {
     "n_estimators": [100, 200, 300],
     "max_depth": [2, 3, 4, 5],
     "learning_rate": [0.01, 0.02, 0.03, 0.05, 0.1],
+}
+DIRECT_GRID_1 = {
+    **LOAD_GRID_1,
+    "n_estimators": [100],
 }
 FORECAST_START_TIMESTEPS = tuple(range(12, 85, 12))
 
@@ -118,6 +124,39 @@ def _get_valid_data(
     return valid_frame[feature_columns], valid_frame[TARGET_COLUMN]
 
 
+def _score_one_step(
+    model: XGBRegressor,
+    frame: pd.DataFrame,
+    feature_columns: list[str],
+    split: str,
+) -> tuple[float, float, pd.DataFrame]:
+    required_columns = {"profile_id", "household_id", "date", "timestep"}
+    missing_columns = sorted(required_columns - set(frame.columns))
+    if missing_columns:
+        raise ValueError(f"{split} data is missing profile columns: {missing_columns}")
+
+    features, targets = _get_valid_data(frame, feature_columns, split)
+    predictions = model.predict(features)
+    errors = predictions - targets.to_numpy(dtype=float)
+    evaluation = frame.loc[targets.index, [
+        "profile_id",
+        "household_id",
+        "date",
+        "timestep",
+    ]].copy()
+    evaluation["actual"] = targets.to_numpy(dtype=float)
+    evaluation["predicted"] = predictions
+    evaluation["error"] = errors
+    profile_rmse = evaluation.groupby("profile_id")["error"].apply(
+        lambda values: float((values.pow(2).mean()) ** 0.5)
+    )
+    return (
+        float(profile_rmse.mean()),
+        float((evaluation["error"].pow(2).mean()) ** 0.5),
+        evaluation.reset_index(drop=True),
+    )
+
+
 def _score_recursive_full_day(
     model: XGBRegressor,
     frame: pd.DataFrame,
@@ -178,6 +217,7 @@ def _score_recursive_full_day(
                 current_base_load=state["current"],
                 base_load_history=state["history"],
                 required_features=feature_columns,
+                profile_date=state["date"],
             )
             if current_timestep == state["start_timestep"]:
                 for column, expected_value in state["expected_start_features"].items():
@@ -371,7 +411,7 @@ def _make_model(params: dict[str, Any]) -> XGBRegressor:
 def hypam_sweep(
     grid: dict[str, list[Any]] | None = None,
 ) -> pd.DataFrame:
-    """Tune the load single-step XGBoost model using train and validation only."""
+    """Tune the load y1 model using train and one-step validation RMSE."""
     selected_grid = LOAD_GRID_1 if grid is None else grid
     param_configs = build_param_grid(selected_grid)
 
@@ -387,7 +427,7 @@ def hypam_sweep(
     for index, params in enumerate(param_configs, 1):
         model = _make_model(params)
         model.fit(x_train, y_train)
-        recursive_rmse, next_step_rmse, validation_errors = _score_recursive_full_day(
+        validation_rmse, pooled_rmse, validation_errors = _score_one_step(
             model,
             validation_frame,
             feature_columns,
@@ -396,24 +436,21 @@ def hypam_sweep(
         rows.append(
             {
                 **params,
-                "validation_recursive_rmse": recursive_rmse,
-                "validation_next_step_rmse": next_step_rmse,
-                "forecast_start_timesteps": ",".join(
-                    map(str, FORECAST_START_TIMESTEPS)
-                ),
+                "validation_rmse": validation_rmse,
+                "validation_pooled_rmse": pooled_rmse,
             }
         )
-        if recursive_rmse < best_score:
-            best_score = recursive_rmse
+        if validation_rmse < best_score:
+            best_score = validation_rmse
             best_validation_errors = validation_errors
         print(
             f"[{index}/{len(param_configs)}] "
-            f"params={params} recursive_rmse={recursive_rmse:.6f} "
-            f"next_step_rmse={next_step_rmse:.6f}"
+            f"params={params} validation_rmse={validation_rmse:.6f} "
+            f"pooled_rmse={pooled_rmse:.6f}"
         )
 
     results = pd.DataFrame(rows).sort_values(
-        "validation_recursive_rmse",
+        "validation_rmse",
         ignore_index=True,
     )
     SINGLE_STEP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -423,9 +460,7 @@ def hypam_sweep(
 
     best_result = results.iloc[0]
     best_params = {
-        key: best_result[key].item()
-        if hasattr(best_result[key], "item")
-        else best_result[key]
+        key: type(selected_grid[key][0])(best_result[key])
         for key in selected_grid
     }
     with (SINGLE_STEP_OUTPUT_DIR / "best_params.json").open(
@@ -435,13 +470,10 @@ def hypam_sweep(
         json.dump(
             {
                 "params": best_params,
-                "validation_recursive_rmse": float(
-                    best_result["validation_recursive_rmse"]
+                "validation_rmse": float(best_result["validation_rmse"]),
+                "validation_pooled_rmse": float(
+                    best_result["validation_pooled_rmse"]
                 ),
-                "validation_next_step_rmse": float(
-                    best_result["validation_next_step_rmse"]
-                ),
-                "forecast_start_timesteps": list(FORECAST_START_TIMESTEPS),
             },
             file,
             indent=2,
@@ -454,17 +486,13 @@ def hypam_sweep(
     )
 
     print(f"Best params: {best_params}")
-    print(
-        "Best validation recursive full-day RMSE: "
-        f"{best_result['validation_recursive_rmse']:.6f}"
-    )
-    print(f"Best validation next-step RMSE: {best_result['validation_next_step_rmse']:.6f}")
+    print(f"Best validation y1 RMSE: {best_result['validation_rmse']:.6f}")
     print(f"Saved sweep results to {SINGLE_STEP_OUTPUT_DIR}")
     return results
 
 
 def evaluate_best_on_test() -> dict[str, Any]:
-    """Refit the selected model on train+validation and evaluate it on test."""
+    """Refit the selected y1 model on train+validation and evaluate test once."""
     best_params_path = SINGLE_STEP_OUTPUT_DIR / "best_params.json"
     if not best_params_path.is_file():
         raise FileNotFoundError(
@@ -490,7 +518,7 @@ def evaluate_best_on_test() -> dict[str, Any]:
     _, y_test = _get_valid_data(test_frame, feature_columns, "test")
     model = _make_model(best_params)
     model.fit(x_train_validation, y_train_validation)
-    test_recursive_rmse, test_next_step_rmse, test_errors = _score_recursive_full_day(
+    test_rmse, test_pooled_rmse, test_errors = _score_one_step(
         model,
         test_frame,
         feature_columns,
@@ -499,11 +527,10 @@ def evaluate_best_on_test() -> dict[str, Any]:
 
     result = {
         "params": best_params,
-        "validation_recursive_rmse": best_result["validation_recursive_rmse"],
-        "validation_next_step_rmse": best_result["validation_next_step_rmse"],
-        "forecast_start_timesteps": list(FORECAST_START_TIMESTEPS),
-        "test_recursive_rmse": test_recursive_rmse,
-        "test_next_step_rmse": test_next_step_rmse,
+        "validation_rmse": best_result["validation_rmse"],
+        "validation_pooled_rmse": best_result["validation_pooled_rmse"],
+        "test_rmse": test_rmse,
+        "test_pooled_rmse": test_pooled_rmse,
         "train_validation_rows": len(y_train_validation),
         "test_rows": len(y_test),
     }
@@ -517,8 +544,8 @@ def evaluate_best_on_test() -> dict[str, Any]:
         index=False,
     )
 
-    print(f"Final test recursive full-day RMSE: {test_recursive_rmse:.6f}")
-    print(f"Final test next-step RMSE: {test_next_step_rmse:.6f}")
+    print(f"Final test y1 RMSE: {test_rmse:.6f}")
+    print(f"Final test pooled y1 RMSE: {test_pooled_rmse:.6f}")
     print(
         "Saved final test evaluation to "
         f"{SINGLE_STEP_OUTPUT_DIR / 'test_evaluation.json'}"
@@ -536,7 +563,7 @@ def direct_horizon_sweep(
             f"Unsupported direct horizon {horizon}; expected one of {DIRECT_HORIZONS}"
         )
 
-    selected_grid = LOAD_GRID_1 if grid is None else grid
+    selected_grid = DIRECT_GRID_1 if grid is None else grid
     param_configs = build_param_grid(selected_grid)
     target_column = f"y{horizon}"
 

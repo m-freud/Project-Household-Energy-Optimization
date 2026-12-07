@@ -25,6 +25,15 @@ class Household:
         # timing info
         self.current_timestep = start_time  # start time of the simulation for this household
         self.household_id = household_id
+        self.base_load_profile_date: str | None = None
+        self.base_load_source_household_id: str | None = None
+        self.pv_profile_date: str | None = None
+        self.ev1_profile_date: str | None = None
+        self.ev2_profile_date: str | None = None
+        self.ev1_work_day: bool | None = None
+        self.ev2_work_day: bool | None = None
+        self.ev1_veh_id: str | None = None
+        self.ev2_veh_id: str | None = None
 
         # you can create empty or full
         self.scenario = scenario
@@ -64,6 +73,8 @@ class Household:
             "ev2_at_home": {},
             "ev1_at_charging_station": {},
             "ev2_at_charging_station": {},
+            "ev1_status": {},
+            "ev2_status": {},
             "ev1_load": {},
             "ev2_load": {},
             "ev1_power": {},
@@ -129,7 +140,7 @@ class Household:
                 # EVs cannot discharge to the grid in this model
 
         for ev in [self.ev1, self.ev2]:
-            if ev and not (ev.at_home or ev.at_charging_station):
+            if ev and ev.status == 1:
                 # apply driving load (load = 0 when idle)
                 ev.take_load(ev.load, duration_hours)
 
@@ -163,11 +174,13 @@ class Household:
             self.history["ev1_load"][self.current_timestep] = self.ev1.load
             self.history["ev1_at_home"][self.current_timestep] = int(self.ev1.at_home)
             self.history["ev1_at_charging_station"][self.current_timestep] = int(self.ev1.at_charging_station)
+            self.history["ev1_status"][self.current_timestep] = int(self.ev1.status)
         else:
             self.history["ev1_soc"][self.current_timestep] = 0.0
             self.history["ev1_load"][self.current_timestep] = 0.0
             self.history["ev1_at_home"][self.current_timestep] = 0
             self.history["ev1_at_charging_station"][self.current_timestep] = 0
+            self.history["ev1_status"][self.current_timestep] = 0
 
         # EV2
         if self.ev2:
@@ -175,11 +188,13 @@ class Household:
             self.history["ev2_load"][self.current_timestep] = self.ev2.load
             self.history["ev2_at_home"][self.current_timestep] = int(self.ev2.at_home)
             self.history["ev2_at_charging_station"][self.current_timestep] = int(self.ev2.at_charging_station)
+            self.history["ev2_status"][self.current_timestep] = int(self.ev2.status)
         else:
             self.history["ev2_soc"][self.current_timestep] = 0.0
             self.history["ev2_load"][self.current_timestep] = 0.0
             self.history["ev2_at_home"][self.current_timestep] = 0
             self.history["ev2_at_charging_station"][self.current_timestep] = 0
+            self.history["ev2_status"][self.current_timestep] = 0
 
         # controls
         for control_key in self.controls:

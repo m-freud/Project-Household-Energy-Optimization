@@ -22,13 +22,12 @@ from src.sqlite_connection import create_source_connection
 
 CONTROLLERS = (
     "mpc_single_step",
-    "mpc_multi_step",
-    "mpc_multi_step_recursive",
     "mpc_multi_model",
     "mpc_multi_model_recursive",
-    "mpc_multi_step_high_res",
-    "mpc_multi_model_high_res",
+    "mpc_long_single_step",
+    "mpc_long_multi_model",
 )
+DEFAULT_CONTROLLERS = ("mpc_single_step", "mpc_long_single_step")
 PREDICTOR_METHODS = {
     "predict_ev_status": "ev_status",
     "predict_base_load": "base_load",
@@ -84,6 +83,7 @@ class _Profiler:
     def __init__(self, predictor: Any) -> None:
         self.metrics: dict[str, Any] = self._new_metrics()
         self._restore: list[tuple[Any, str, Any]] = []
+        self._wrapped_model_ids: set[int] = set()
         self._wrap_predictor(predictor)
         self._wrap_models(predictor)
 
@@ -141,24 +141,41 @@ class _Profiler:
 
     def _wrap_models(self, predictor: Any) -> None:
         for label, model in _model_entries(predictor):
-            original_predict = model.predict
+            self._wrap_model(model, label)
 
-            def timed_model_predict(
-                *args: Any,
-                _original: Callable[..., Any] = original_predict,
-                _label: str = label,
-                **kwargs: Any,
-            ) -> Any:
-                started = time.perf_counter()
-                try:
-                    return _original(*args, **kwargs)
-                finally:
-                    self.metrics["model_seconds"][_label] += (
-                        time.perf_counter() - started
-                    )
-                    self.metrics["model_calls"][_label] += 1
+        model_loader = getattr(predictor, "_load_model", None)
+        if model_loader is not None:
+            def timed_model_loader(model_path: Path, model_class: type) -> Any:
+                model = model_loader(model_path, model_class)
+                model_path = Path(model_path)
+                label = "longitudinal:" + ":".join(
+                    (*model_path.parts[-3:-1], model_path.stem)
+                )
+                self._wrap_model(model, label)
+                return model
 
-            self._wrap(model, "predict", timed_model_predict)
+            self._wrap(predictor, "_load_model", timed_model_loader)
+
+    def _wrap_model(self, model: Any, label: str) -> None:
+        if id(model) in self._wrapped_model_ids:
+            return
+        self._wrapped_model_ids.add(id(model))
+        original_predict = model.predict
+
+        def timed_model_predict(
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            started = time.perf_counter()
+            try:
+                return original_predict(*args, **kwargs)
+            finally:
+                self.metrics["model_seconds"][label] += (
+                    time.perf_counter() - started
+                )
+                self.metrics["model_calls"][label] += 1
+
+        self._wrap(model, "predict", timed_model_predict)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -303,7 +320,7 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, float]:
 def run_profile(
     household_ids: list[int],
     output_path: Path,
-    controller_names: tuple[str, ...] = CONTROLLERS,
+    controller_names: tuple[str, ...] = DEFAULT_CONTROLLERS,
 ) -> None:
     unknown_controllers = set(controller_names) - set(CONTROLLERS)
     if unknown_controllers:
@@ -427,8 +444,8 @@ def main() -> None:
         "--controllers",
         nargs="+",
         choices=CONTROLLERS,
-        default=list(CONTROLLERS),
-        help="MPC controllers to profile (default: all configured MPC controllers)",
+        default=list(DEFAULT_CONTROLLERS),
+        help="MPC controllers to profile (default: single-step vs longitudinal single-step)",
     )
     parser.add_argument(
         "--output",

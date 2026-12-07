@@ -53,6 +53,7 @@ def _predict_pv_gen(
             daylight_start=daylight_start,
             daylight_end=daylight_end,
             required_features=model_features,
+            profile_date=household.pv_profile_date,
         )
 
         # ensure completness of features for the model

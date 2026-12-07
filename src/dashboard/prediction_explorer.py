@@ -45,12 +45,9 @@ PREDICTOR_OPTIONS = {
     "rf": "random forest (base load + pv gen + ev status)",
     "ridge": "ridge (base load + pv gen + ev status)",
     "single_step": "single_step (recursive ML)",
-    "multi_step": "multi_step (linear interpolation)",
-    "multi_step_recursive": "multi_step (recursive interpolation)",
     "multi_model": "multi_model (linear interpolation)",
     "multi_model_recursive": "multi_model (recursive interpolation)",
     "multi_model_anchored_recursive": "multi_model (anchored recursive interpolation)",
-    "multi_step_high_res": "multi_step_high_res (1-95 horizons)",
     "multi_model_high_res": "multi_model_high_res (1-95 horizons)",
 }
 
@@ -139,11 +136,6 @@ def _load_trained_mpc_predictor(predictor_name: str) -> BasePredictor:
     }
     builders = {
         "single_step": build_single_step_predictor,
-        "multi_step": build_multi_step_predictor,
-        "multi_step_recursive": partial(
-            build_multi_step_predictor,
-            interpolation="recursive",
-        ),
         "multi_model": build_multi_model_predictor,
         "multi_model_recursive": partial(
             build_multi_model_predictor,
@@ -153,7 +145,6 @@ def _load_trained_mpc_predictor(predictor_name: str) -> BasePredictor:
             build_multi_model_predictor,
             interpolation="anchored_recursive",
         ),
-        "multi_step_high_res": build_multi_step_high_res_predictor,
         "multi_model_high_res": build_multi_model_high_res_predictor,
     }
     try:
@@ -175,12 +166,9 @@ def _build_predictor(
         return _load_predictor(predictor_name)
     if predictor_name in {
         "single_step",
-        "multi_step",
-        "multi_step_recursive",
         "multi_model",
         "multi_model_recursive",
         "multi_model_anchored_recursive",
-        "multi_step_high_res",
         "multi_model_high_res",
     }:
         return _load_trained_mpc_predictor(predictor_name)
@@ -272,12 +260,9 @@ def _build_default_policy_name(
         return f"mpc_ridge_{timestamp}"
     if predictor_name in {
         "single_step",
-        "multi_step",
-        "multi_step_recursive",
         "multi_model",
         "multi_model_recursive",
         "multi_model_anchored_recursive",
-        "multi_step_high_res",
         "multi_model_high_res",
     }:
         return f"mpc_{predictor_name}_{timestamp}"

@@ -4,8 +4,12 @@ from training.features.feature_parquets._split_utils import (
     assign_profiles_to_splits,
     split_household_ids,
 )
-from training.features.feature_parquets.ev2 import create_train_features as ev2_features
-from training.features.feature_parquets.pv import create_train_features as pv_features
+from training.features.feature_parquets.ev.lateral import (
+    create_train_features as ev_features,
+)
+from training.features.feature_parquets.pv.lateral import (
+    create_train_features as pv_features,
+)
 
 
 def test_household_id_split_is_deterministic_disjoint_and_approximately_80_10_10():
@@ -51,22 +55,57 @@ def test_profiles_from_the_same_household_are_assigned_to_the_same_split():
     }
 
 
-def test_ev2_features_preserve_source_household_id():
+def test_channel_neutral_ev_features_preserve_vehicle_and_calendar():
     profile = pd.DataFrame(
         {
-            "period": range(1, ev2_features.PERIODS_PER_DAY + 1),
-            "7": [0] * ev2_features.PERIODS_PER_DAY,
+            "period": range(1, ev_features.PERIODS_PER_DAY + 1),
+            "7": [0] * ev_features.PERIODS_PER_DAY,
         }
     )
 
-    features = ev2_features._make_profile_features(
+    features = ev_features._make_profile_features(
         profile,
         "7",
-        {"profile_id": "person-profile", "household_id": "source-household"},
+        {"veh_id": "source-vehicle", "date": "2023-01-02"},
     )
 
-    assert set(features["profile_id"]) == {"person-profile"}
-    assert set(features["household_id"]) == {"source-household"}
+    assert set(features["profile_id"]) == {"source-vehicle-2023-01-02"}
+    assert set(features["veh_id"]) == {"source-vehicle"}
+    assert set(features["household_id"]) == {"source-vehicle"}
+    assert features["weekday_0"].eq(1).all()
+    assert features["month_1"].eq(1).all()
+    assert "ev_key" not in features
+
+
+def test_ev_lateral_split_keeps_vehicles_disjoint_and_uses_exact_80_10_10_counts():
+    profile_ids = [str(profile_id) for profile_id in range(1_000)]
+    vehicle_id_by_profile = {
+        profile_id: f"vehicle-{int(profile_id) // 50}"
+        for profile_id in profile_ids
+    }
+
+    first_split = ev_features._split_profiles_by_vehicle(
+        profile_ids,
+        vehicle_id_by_profile,
+    )
+    second_split = ev_features._split_profiles_by_vehicle(
+        profile_ids,
+        vehicle_id_by_profile,
+    )
+
+    assert first_split == second_split
+    assert {split: len(profiles) for split, profiles in first_split.items()} == {
+        "train": 800,
+        "test": 100,
+        "validation": 100,
+    }
+    vehicles_by_split = {
+        split: {vehicle_id_by_profile[profile_id] for profile_id in profiles}
+        for split, profiles in first_split.items()
+    }
+    assert vehicles_by_split["train"].isdisjoint(vehicles_by_split["test"])
+    assert vehicles_by_split["train"].isdisjoint(vehicles_by_split["validation"])
+    assert vehicles_by_split["test"].isdisjoint(vehicles_by_split["validation"])
 
 
 def test_pv_split_reserves_runtime_and_uses_disjoint_days_for_test_and_validation():

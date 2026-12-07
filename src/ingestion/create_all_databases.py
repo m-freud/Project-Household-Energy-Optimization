@@ -14,10 +14,9 @@ from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 CH_DIR = ROOT_DIR / "data" / "dataset_CH_load"
-RAW_METER_DIR = CH_DIR / "smart_meter_data"
 FILTERED_METER_DIR = CH_DIR / "smart_meter_data_filtered"
 PV_DIR = ROOT_DIR / "data" / "dataset_DE_PV"
-EV_DIR = ROOT_DIR / "data" / "dataset_VISTA_EV"
+PSRC_TRIPS_CSV = ROOT_DIR / "data" / "dataset_PRSC_EV" / "gpstrips_filtered.csv"
 STAGING_DIR = ROOT_DIR / "sqlite" / "staging"
 
 PV_COLUMNS = (
@@ -75,31 +74,15 @@ STEPS: tuple[tuple[str, Path | None], ...] = (
         Path("src/ingestion/external_data/pv/select_ext_runtime_profiles.py"),
     ),
     (
-        "Filter VISTA EV1 commute pairs",
-        Path("data/dataset_VISTA_EV/create_work_commute_pairs_table.py"),
+        "Build PSRC EV status staging database",
+        Path("src/ingestion/external_data/ev_psrc/create_ev_psrc_database.py"),
     ),
-    (
-        "Build VISTA EV1 staging database",
-        Path("src/ingestion/external_data/ev1/create_ev1_database.py"),
-    ),
-    (
-        "Calculate VISTA EV1 metadata",
-        Path("src/ingestion/external_data/ev1/create_ev1_metadata_table.py"),
-    ),
-    (
-        "Filter VISTA EV2 casual commute chains",
-        Path("data/dataset_VISTA_EV/create_casual_commutes_table.py"),
-    ),
-    (
-        "Build VISTA EV2 staging database",
-        Path("src/ingestion/external_data/ev2/create_ev2_database.py"),
-    ),
-    # (
-    #     "Calculate VISTA EV2 metadata",
-    #     Path("data/dataset_VISTA_EV/create_ev2_metadata_table.py"),
-    # ),
     ("Build runtime database", Path("src/ingestion/external_data/create_replacement_db.py")),
     ("Build training database", Path("src/ingestion/external_data/create_training_tables.py")),
+    (
+        "Create longitudinal training profile manifest",
+        Path("src/ingestion/external_data/create_longitudinal_training_manifest.py"),
+    ),
 )
 
 
@@ -116,11 +99,9 @@ def _required_inputs() -> list[Path]:
     )
     inputs = [
         _resolve_path(excel_path),
-        EV_DIR / "T_VISTA1218_V1.csv",
         PV_DIR / "pv_data_raw.csv",
+        PSRC_TRIPS_CSV,
     ]
-    if _has_csv_files(RAW_METER_DIR):
-        inputs.append(CH_DIR / "metadata.csv")
     return inputs
 
 
@@ -129,15 +110,15 @@ def _has_csv_files(directory: Path) -> bool:
 
 
 def _use_filtered_load_data() -> bool:
-    return not _has_csv_files(RAW_METER_DIR) and _has_csv_files(FILTERED_METER_DIR)
+    return _has_csv_files(FILTERED_METER_DIR)
 
 
 def _missing_inputs() -> list[str]:
     missing = [str(path) for path in _required_inputs() if not path.is_file()]
-    if not _has_csv_files(RAW_METER_DIR) and not _has_csv_files(FILTERED_METER_DIR):
+    if not _has_csv_files(FILTERED_METER_DIR):
         missing.append(
-            f"{RAW_METER_DIR} or {FILTERED_METER_DIR} "
-            "(expected household CSV files)"
+            f"{FILTERED_METER_DIR} "
+            "(expected filtered household CSV files; raw files alone are not used)"
         )
     return missing
 
@@ -266,17 +247,11 @@ def _verify_outputs() -> None:
             "pv_gen_pool",
             "runtime_pool",
         },
-        STAGING_DIR / "VISTA_ev1_status.db": {
-            "ev1_status",
-            "ev1_distances",
-            "ev1_persons",
-            "ev1_metadata",
-        },
-        STAGING_DIR / "VISTA_ev2_status.db": {
-            "ev2_status",
-            "ev2_distances",
-            "ev2_persons",
-            "ev2_metadata",
+        STAGING_DIR / "PSRC_ev_status.db": {
+            "ev_status",
+            "ev_at_charging_station",
+            "ev_distances",
+            "ev_metadata",
         },
         ROOT_DIR / "sqlite" / "source_runtime.db": {
             "base_load",
@@ -289,18 +264,24 @@ def _verify_outputs() -> None:
             "ev2_at_home",
             "ev1_at_charging_station",
             "ev2_at_charging_station",
+            "ev1_status",
+            "ev2_status",
             "ev1_max_charge",
             "ev2_max_charge",
             "ev1_buy_price",
             "ev2_buy_price",
-            "ev2_persons",
+            "runtime_load_profiles",
+            "runtime_pv_profiles",
+            "psrc_runtime_profiles",
         },
         ROOT_DIR / "sqlite" / "source_runtime_training.db": {
             "load",
             "pv_gen",
             "ev1_status",
             "ev2_status",
-            "ev2_persons",
+            "ev_metadata",
+            "ev_at_charging_station",
+            "longitudinal_profile_manifest",
         },
     }
     for path, required_tables in databases.items():
@@ -317,19 +298,12 @@ def run_pipeline() -> None:
 
     use_filtered_load_data = _use_filtered_load_data()
     if use_filtered_load_data:
+        _verify_filtered_load_inputs()
         print(
-            "Raw CH measurements not found; using existing filtered files in "
-            f"{FILTERED_METER_DIR}"
+            f"Using existing filtered CH files in {FILTERED_METER_DIR}"
         )
 
     for label, script in STEPS:
-        if (
-            script == Path("data/dataset_CH_load/filter_single_family_houses.py")
-            and use_filtered_load_data
-        ):
-            _verify_filtered_load_inputs()
-            print(f"\n== Using existing filtered CH data: {FILTERED_METER_DIR} ==")
-            continue
         if script is None:
             pv_rows = _write_non_empty_pv_csv(
                 PV_DIR / "pv_data_raw.csv",
@@ -341,8 +315,6 @@ def run_pipeline() -> None:
             )
         else:
             _run_step(label, script)
-            if script == Path("data/dataset_CH_load/filter_single_family_houses.py"):
-                _verify_filtered_load_inputs()
 
     _verify_outputs()
     print("\nAll source, staging, runtime, and training databases were created.")
@@ -363,15 +335,6 @@ def main() -> None:
     if args.dry_run:
         use_filtered_load_data = _use_filtered_load_data()
         for index, (label, script) in enumerate(STEPS, start=1):
-            if (
-                script == Path("data/dataset_CH_load/filter_single_family_houses.py")
-                and use_filtered_load_data
-            ):
-                print(
-                    f"{index:2}. Use existing filtered CH CSVs: "
-                    f"{FILTERED_METER_DIR}"
-                )
-                continue
             suffix = (
                 " (pv_data_raw.csv -> pv_data_non_empty.csv)"
                 if script is None
