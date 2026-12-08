@@ -288,7 +288,7 @@ class MPCController(BaseController):
             "ev2_power": ev2_power,
         }
 
-    def set_controls(self, household: Household, scenario: Scenario):
+    def set_controls(self, household: Household):
         # fetch current states
         current_timestep = household.current_timestep
         bess_soc = household.bess_soc

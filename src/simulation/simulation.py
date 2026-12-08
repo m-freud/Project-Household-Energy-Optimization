@@ -1,19 +1,16 @@
+
+# os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 # paste this to enable src. imports# paste this to enable src. imports
-import os
-from pathlib import Path
-import sqlite3
-import sys
-
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-
+# import sys
 # find the repository root that contains 'src'
-repo_root = next((p for p in Path.cwd().resolve().parents if (p / "src").exists()), "")
-sys.path.insert(0, str(repo_root))
+# repo_root = next((p for p in Path.cwd().resolve().parents if (p / "src").exists()), "")
+# sys.path.insert(0, str(repo_root))
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import get_context
-from pathlib import Path
 import time
+import sqlite3
 from src.runtime_config import RuntimeConfig
 from src.simulation.controllers.base_controller import BaseController
 from src.simulation.devices.bess import BESS
@@ -28,9 +25,8 @@ from src.sqlite_connection import (
     fetch_multiple_timeseries,
     source_sqlite_conn,
 )
-from src.simulation._sim_utils import build_controller_factories, build_parser, make_mpc_controller
+from src.simulation._sim_utils import build_controller_factories, build_parser
 from src.simulation._sim_utils.save_results import (
-    DEFAULT_HISTORY_MEASUREMENTS,
     load_history_payload_to_sqlite,
     load_household_history_to_sqlite,
     load_household_results_to_sqlite,
@@ -768,7 +764,7 @@ def parse_scenarios(scenarios_arg: str) -> list[Scenario]:
         return [scenario_catalog[name] for name in requested_scenario_names]
 
 
-def parse_controllers(controllers_arg: str) -> list[str] | None:
+def parse_controllers(controllers_arg: str) -> list[str]|None:
     if controllers_arg == "all":
         return None
     else:

@@ -26,7 +26,6 @@ from src.simulation.scenarios.scenario import Scenario
 from src.runtime_config import RuntimeConfig
 from typing import TypeVar
 from xgboost import XGBClassifier, XGBRegressor
-import re
 
 TXGBModel = TypeVar("TXGBModel", XGBRegressor, XGBClassifier)
 TLoadedModel = TypeVar("TLoadedModel")
@@ -74,7 +73,7 @@ def build_mpc_controller(
 def make_mpc_controller(
     name: str,
     horizon: int=96,
-    predictor: BasePredictor | None = None,
+    predictor: BasePredictor = OraclePredictor(),
     duration_hours: float = 0.25,
     buffer_config: DeviceBufferConfig | None = None,
 ) -> Callable[[Household, Scenario], MPCController]:
@@ -88,7 +87,6 @@ def make_mpc_controller(
     )
 
 
-
 def _load_xgb_model(model_path: Path, model_class: type[TXGBModel]) -> TXGBModel:
     model = model_class()
     try:
@@ -96,54 +94,6 @@ def _load_xgb_model(model_path: Path, model_class: type[TXGBModel]) -> TXGBModel
     except Exception as exc:
         raise RuntimeError(f"Failed to load XGBoost model from '{model_path}'.") from exc
     return model
-
-
-def _single_model_path(family: str, target: str) -> Path:
-    family_key = str(family).lower()
-    family_config = RuntimeConfig.MODEL_FAMILY_CONFIGS[family_key]
-    model_dir = family_config.target_model_dirs[target]
-    suffix = family_config.file_suffix
-
-    preferred = Path(model_dir / f"model{suffix}")
-    if preferred.exists():
-        return preferred
-
-    fallback = Path(model_dir / f"fold_1{suffix}")
-    if fallback.exists():
-        return fallback
-
-    raise FileNotFoundError(
-        f"Missing single model for {family_key}:{target}. Looked for {preferred} and {fallback}."
-    )
-
-def _load_composite_model_bank(
-    target: str,
-    model_class: type[TXGBModel],
-    model_directories_by_target: dict[str, Path],
-) -> dict[int, TXGBModel]:
-    model_dir = model_directories_by_target[target] / "per_horizon_single_step"
-    anchor_horizons = {
-        "base_load": (1, 8, 16, 32, 64, 80),
-        "pv_gen": (1, 8, 16, 32, 64),
-        "ev1_status": (1,),
-        "ev2_status": (1,),
-    }
-    if target not in anchor_horizons:
-        raise ValueError(f"No anchor horizons configured for target '{target}'")
-    model_bank: dict[int, TXGBModel] = {}
-    missing_horizons = []
-    for horizon in anchor_horizons[target]:
-        model_path = model_dir / f"single_y{horizon}.json"
-        if not model_path.is_file():
-            missing_horizons.append(horizon)
-            continue
-        model_bank[horizon] = _load_xgb_model(model_path, model_class)
-    if missing_horizons:
-        raise FileNotFoundError(
-            f"Missing required anchor models for '{target}' in '{model_dir}': "
-            f"{missing_horizons}"
-        )
-    return model_bank
 
 
 def _load_lateral_anchor_model_bank(
@@ -185,31 +135,7 @@ def _load_lateral_single_step_model(
     return _load_xgb_model(model_path, model_class)
 
 
-def _load_high_res_composite_model_bank(
-    target: str,
-    model_class: type[TXGBModel],
-    model_directories_by_target: dict[str, Path],
-) -> dict[int, TXGBModel]:
-    model_dir = model_directories_by_target[target] / "per_horizon_single_step"
-    model_paths = sorted(model_dir.glob("single_y*_high_res.json"))
-    model_bank: dict[int, TXGBModel] = {}
-    for model_path in model_paths:
-        match = re.fullmatch(r"single_y(\d+)_high_res\.json", model_path.name)
-        if match is not None:
-            model_bank[int(match.group(1))] = _load_xgb_model(model_path, model_class)
-
-    expected_horizons = set(range(1, 96))
-    missing_horizons = expected_horizons - model_bank.keys()
-    if missing_horizons:
-        raise FileNotFoundError(
-            f"Missing high-resolution per-horizon models for '{target}' in "
-            f"'{model_dir}': {sorted(missing_horizons)}"
-        )
-    return model_bank
-
-
 def build_single_step_predictor(
-    model_directories_by_target: dict[str, Path],
 ) -> RecursiveMLPredictor:
     model_root = RuntimeConfig.ROOT_DIR / "models"
     return RecursiveMLPredictor(
@@ -227,7 +153,6 @@ def build_single_step_predictor(
 
 
 def build_multi_model_predictor(
-    model_directories_by_target: dict[str, Path],
     interpolation: Literal["linear", "recursive", "anchored_recursive"] = "linear",
 ) -> AnchoredMLPredictor:
     model_root = RuntimeConfig.ROOT_DIR / "models" / "ev" / "lateral" / "y1"
@@ -255,44 +180,16 @@ def build_multi_model_predictor(
     )
 
 
-def build_multi_model_high_res_predictor(
-    model_directories_by_target: dict[str, Path],
-) -> AnchoredMLPredictor:
-    return AnchoredMLPredictor(
-        base_load_model_bank=_load_high_res_composite_model_bank(
-            "base_load",
-            XGBRegressor,
-            model_directories_by_target,
-        ),
-        pv_gen_model_bank=_load_high_res_composite_model_bank(
-            "pv_gen",
-            XGBRegressor,
-            model_directories_by_target,
-        ),
-        ev1_model_bank=_load_high_res_composite_model_bank(
-            "ev1_status",
-            XGBClassifier,
-            model_directories_by_target,
-        ),
-        ev2_model_bank=_load_high_res_composite_model_bank(
-            "ev2_status",
-            XGBClassifier,
-            model_directories_by_target,
-        ),
-    )
-
-
 def build_longitudinal_predictor(
-    model_directories_by_target: dict[str, Path],
     *,
     prediction_mode: Literal["single_step", "multi_model"],
 ) -> LongitudinalMLPredictor:
-    _ = model_directories_by_target
     model_root = RuntimeConfig.ROOT_DIR / "models"
     validate_longitudinal_station_model_coverage(
         model_root,
         RuntimeConfig.SOURCE_SQLITE_PATH,
     )
+
     if prediction_mode == "single_step":
         pv_gen_model_bank = {
             1: _load_lateral_single_step_model("pv", XGBRegressor)
@@ -308,6 +205,7 @@ def build_longitudinal_predictor(
 
 def build_controller_factories(
     requested_names: list[str] | None = None,
+    model_directories_by_target: dict[str, Path] | None = None,
 ) -> dict[str, Callable[[Household, Scenario], BaseController]]:
     available_names = {
         "no_control",
@@ -351,7 +249,6 @@ def build_controller_factories(
     if "mpc_oracle" in selected_names:
         factories["mpc_oracle"] = make_mpc_controller(
             "mpc_oracle",
-            horizon=96,
             predictor=OraclePredictor(),
         )
     if "mpc_history_avg" in selected_names:
@@ -393,7 +290,6 @@ def build_controller_factories(
             build_multi_model_predictor,
             interpolation="anchored_recursive",
         ),
-        "mpc_multi_model_high_res": build_multi_model_high_res_predictor,
         "mpc_long_single_step": partial(
             build_longitudinal_predictor,
             prediction_mode="single_step",

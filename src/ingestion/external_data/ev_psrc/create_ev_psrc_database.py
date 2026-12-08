@@ -85,9 +85,9 @@ def _build_day_state(day_trips: pd.DataFrame) -> tuple[list[int], list[int]]:
             context=context,
         )
 
-        start_period = int(round(trip.start_minutes / 15.0)) + 1
+        start_period = int(round(trip.start_minutes / 15.0)) + 1  # type: ignore
         trip_start_idx = max(0, min(PERIODS_PER_DAY - 1, start_period - 1))
-        trip_periods = max(1, int(round(float(trip.duration) / 15.0)))
+        trip_periods = max(1, int(round(float(trip.duration) / 15.0)))  # type: ignore
         trip_end_idx = min(PERIODS_PER_DAY, trip_start_idx + trip_periods)
 
         for period_idx in range(trip_start_idx, trip_end_idx):
@@ -95,7 +95,7 @@ def _build_day_state(day_trips: pd.DataFrame) -> tuple[list[int], list[int]]:
             at_charging_station[period_idx] = 0
 
         if index + 1 < len(trips):
-            next_start_period = int(round(trips[index + 1].start_minutes / 15.0)) + 1
+            next_start_period = int(round(trips[index + 1].start_minutes / 15.0)) + 1 # type: ignore
             next_start_idx = max(
                 trip_end_idx,
                 min(PERIODS_PER_DAY, next_start_period - 1),
@@ -321,8 +321,8 @@ def build_database(trips: pd.DataFrame, database_path: Path = DATABASE_PATH) -> 
                 (
                     veh_id,
                     date,
-                    int(trip.trip_no),
-                    float(trip.dist_km),
+                    int(trip.trip_no), # type: ignore
+                    float(trip.dist_km), # type: ignore
                 )
                 for trip in day_trips.itertuples(index=False)
             )
