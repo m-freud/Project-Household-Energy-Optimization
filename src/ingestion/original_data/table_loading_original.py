@@ -145,7 +145,6 @@ def enrich_ev_charge_rates(wb):
 
 
 def add_combined_ev_states():
-    # ev status = 1 - ev_at_home + ev_at_charging_station, evaluated per household column
     for ev_num in ("1", "2"):
         source_home = f"ev{ev_num}_at_home"
         source_station = f"ev{ev_num}_at_charging_station"
@@ -166,8 +165,23 @@ def add_combined_ev_states():
         value_columns = [column for column in home_df.columns if column != "period"]
 
         for column in value_columns:
-            status_df[column] = 1 - pd.to_numeric(home_df[column], errors="coerce") + pd.to_numeric(
-                station_df[column], errors="coerce"
+            at_home = pd.to_numeric(home_df[column], errors="raise")
+            at_station = pd.to_numeric(station_df[column], errors="raise")
+            if (
+                at_home.isna().any()
+                or at_station.isna().any()
+                or not at_home.isin((0, 1)).all()
+                or not at_station.isin((0, 1)).all()
+            ):
+                raise ValueError(f"{source_home} and {source_station} must contain binary values")
+            if (at_home.eq(1) & at_station.eq(1)).any():
+                raise ValueError(
+                    f"{source_home} and {source_station} cannot both be 1 for {column}"
+                )
+            status_df[column] = np.where(
+                at_home.eq(1),
+                0,
+                np.where(at_station.eq(1), 3, 1),
             )
 
         init_source_conn.execute(f"DROP TABLE IF EXISTS {target_table}")

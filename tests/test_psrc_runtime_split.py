@@ -48,6 +48,49 @@ def test_psrc_runtime_selection_uses_twenty_distinct_vehicles_and_latest_days():
     connection.close()
 
 
+def test_psrc_runtime_reader_accepts_four_states_and_checks_station_flags():
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        "CREATE TABLE ev_status (veh_id TEXT, date TEXT, period INTEGER, status INTEGER)"
+    )
+    connection.execute(
+        "CREATE TABLE ev_metadata (veh_id TEXT, date TEXT, work_day INTEGER)"
+    )
+    connection.execute(
+        "CREATE TABLE ev_at_charging_station "
+        "(veh_id TEXT, date TEXT, period INTEGER, at_charging_station INTEGER)"
+    )
+    connection.execute(
+        "CREATE TABLE ev_distances (veh_id TEXT, date TEXT, dist_km REAL)"
+    )
+    connection.execute(
+        "INSERT INTO ev_metadata VALUES ('vehicle_1', '2020-01-01', 1)"
+    )
+    connection.executemany(
+        "INSERT INTO ev_status VALUES ('vehicle_1', '2020-01-01', ?, ?)",
+        [(period, period % 4) for period in range(1, 97)],
+    )
+    connection.executemany(
+        "INSERT INTO ev_at_charging_station VALUES ('vehicle_1', '2020-01-01', ?, ?)",
+        [(period, int(period % 4 == 3)) for period in range(1, 97)],
+    )
+    connection.execute(
+        "INSERT INTO ev_distances VALUES ('vehicle_1', '2020-01-01', 12.5)"
+    )
+
+    status, at_station, distance, work_day = create_replacement_db._read_psrc_day(
+        connection, "vehicle_1", "2020-01-01"
+    )
+
+    assert status == [period % 4 for period in range(1, 97)]
+    assert sum(value == 2 for value in status) == 24
+    assert sum(value == 3 for value in status) == 24
+    assert at_station == [int(period % 4 == 3) for period in range(1, 97)]
+    assert distance == 12.5
+    assert work_day
+    connection.close()
+
+
 def test_psrc_runtime_selection_requires_twenty_eligible_vehicles():
     connection = sqlite3.connect(":memory:")
     connection.execute(
@@ -176,13 +219,18 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
                         (veh_id, date, work_day, timesteps_at_station)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (vehicle_id, day, work_day, 32 if work_day else 0),
+                    (vehicle_id, day, work_day, 24 if work_day else 0),
                 )
                 connection.executemany(
                     "INSERT INTO ev_status (veh_id, date, period, status) "
                     "VALUES (?, ?, ?, ?)",
                     [
-                        (vehicle_id, day, period, period % 3)
+                        (
+                            vehicle_id,
+                            day,
+                            period,
+                            period % 4 if work_day else period % 3,
+                        )
                         for period in range(1, 97)
                     ],
                 )
@@ -194,7 +242,7 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
                         VALUES (?, ?, ?, ?)
                         """,
                         [
-                            (vehicle_id, day, period, int(period % 3 == 2))
+                            (vehicle_id, day, period, int(period % 4 == 3))
                             for period in range(1, 97)
                         ],
                     )
@@ -243,11 +291,23 @@ def test_psrc_training_profiles_exclude_runtime_and_represent_each_vehicle(
         assert connection.execute(
             "SELECT COUNT(*) FROM ev_at_charging_station"
         ).fetchone()[0] == 96
+        for profile_id, work_day in connection.execute(
+            "SELECT profile_id, work_day FROM ev_metadata"
+        ):
+            profile_statuses = [
+                row[0]
+                for row in connection.execute(
+                    f'SELECT "{profile_id}" FROM ev1_status ORDER BY period'
+                )
+            ]
+            assert set(profile_statuses).issubset({0, 1, 2, 3})
+            assert (3 in profile_statuses) == bool(work_day)
+            assert 2 in profile_statuses
         metadata = connection.execute(
             "SELECT work_day, time_at_station FROM ev_metadata"
         ).fetchall()
         assert all(
-            time_at_station == (8.0 if work_day else 0.0)
+            time_at_station == (6.0 if work_day else 0.0)
             for work_day, time_at_station in metadata
         )
         assert connection.execute(

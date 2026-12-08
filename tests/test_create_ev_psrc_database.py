@@ -81,12 +81,52 @@ def test_day_state_marks_work_stop_until_next_departure():
     assert len(status) == 96
     assert status[:4] == [0] * 4
     assert status[4:6] == [1, 1]
-    assert status[6:12] == [2] * 6
+    assert status[6:12] == [3] * 6
     assert at_station[6:12] == [1] * 6
     assert status[12] == 1
     assert status[13:] == [0] * 83
     assert not any(at_station[:6])
     assert not any(at_station[12:])
+
+
+def test_day_state_marks_non_work_stop_as_idle():
+    trips = pd.DataFrame(
+        [
+            {
+                "veh_id": "v1",
+                "date": "2020-01-01",
+                "trip_no": 1,
+                "start_minutes": 60,
+                "duration": 15,
+                "dist_km": 5.0,
+                "to_home": False,
+                "to_work": False,
+                "tour_w_h": False,
+                "tour_h_h": False,
+                "tour_h_w": False,
+                "tour_w_w": False,
+            },
+            {
+                "veh_id": "v1",
+                "date": "2020-01-01",
+                "trip_no": 2,
+                "start_minutes": 180,
+                "duration": 15,
+                "dist_km": 5.0,
+                "to_home": True,
+                "to_work": False,
+                "tour_w_h": True,
+                "tour_h_h": False,
+                "tour_h_w": False,
+                "tour_w_w": False,
+            },
+        ]
+    )
+
+    status, at_station = _build_day_state(trips)
+
+    assert status[5:12] == [2] * 7
+    assert at_station[5:12] == [0] * 7
 
 
 def test_day_state_clips_a_drive_at_day_end():

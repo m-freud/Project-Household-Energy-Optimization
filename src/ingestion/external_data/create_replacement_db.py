@@ -467,7 +467,7 @@ def _read_psrc_day(
     if [row[0] for row in status_rows] != list(range(1, N_PERIODS + 1)):
         raise ValueError(f"PSRC {veh_id} {date}: expected 96 ordered status periods")
     status = [int(row[1]) for row in status_rows]
-    if any(value not in (0, 1, 2) for value in status):
+    if any(value not in (0, 1, 2, 3) for value in status):
         raise ValueError(f"PSRC {veh_id} {date}: invalid status value")
 
     metadata_row = psrc_conn.execute(
@@ -501,9 +501,9 @@ def _read_psrc_day(
         at_station = [0] * N_PERIODS
     if any(value not in (0, 1) for value in at_station):
         raise ValueError(f"PSRC {veh_id} {date}: invalid charging-station flag")
-    if any(station and value != 2 for station, value in zip(at_station, status)):
+    if any(bool(station) != (value == 3) for station, value in zip(at_station, status)):
         raise ValueError(
-            f"PSRC {veh_id} {date}: charging station is marked while not parked"
+            f"PSRC {veh_id} {date}: status 3 must match charging-station flags"
         )
 
     distance_row = psrc_conn.execute(

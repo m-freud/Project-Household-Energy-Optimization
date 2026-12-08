@@ -103,7 +103,11 @@ def _build_day_state(day_trips: pd.DataFrame) -> tuple[list[int], list[int]]:
         else:
             next_start_idx = PERIODS_PER_DAY
 
-        parked_status = 0 if destination == "home" else 2
+        parked_status = (
+            0 if destination == "home"
+            else 3 if destination == "work"
+            else 2
+        )
         station_flag = int(destination == "work")
         for period_idx in range(trip_end_idx, next_start_idx):
             status[period_idx] = parked_status
@@ -189,7 +193,7 @@ def _create_tables(connection: sqlite3.Connection) -> None:
             veh_id TEXT NOT NULL,
             date TEXT NOT NULL,
             period INTEGER NOT NULL CHECK (period BETWEEN 1 AND 96),
-            status INTEGER NOT NULL CHECK (status IN (0, 1, 2))
+            status INTEGER NOT NULL CHECK (status IN (0, 1, 2, 3))
         )
     """)
     connection.execute("""
@@ -411,8 +415,8 @@ def build_database(trips: pd.DataFrame, database_path: Path = DATABASE_PATH) -> 
             FROM ev_at_charging_station AS station
             JOIN ev_status AS status
               USING (veh_id, date, period)
-            WHERE station.at_charging_station = 1
-              AND status.status != 2
+            WHERE station.at_charging_station !=
+                CASE WHEN status.status = 3 THEN 1 ELSE 0 END
         """).fetchone()[0]
         if (
             actual_status_rows != expected_status_rows

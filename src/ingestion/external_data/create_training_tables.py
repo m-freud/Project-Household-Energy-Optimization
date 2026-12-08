@@ -224,7 +224,12 @@ def create_psrc_ev_status_tables(conn: sqlite3.Connection) -> None:
                 raise ValueError(
                     f"PSRC {veh_id} {date}: expected 96 status periods for training"
                 )
-            profile_statuses[profile_id] = [int(row[1]) for row in rows]
+            statuses = [int(row[1]) for row in rows]
+            if any(value not in (0, 1, 2, 3) for value in statuses):
+                raise ValueError(
+                    f"PSRC {veh_id} {date}: invalid status value for training"
+                )
+            profile_statuses[profile_id] = statuses
             metadata = conn.execute(
                 """
                 SELECT work_day, timesteps_at_station
@@ -262,9 +267,12 @@ def create_psrc_ev_status_tables(conn: sqlite3.Connection) -> None:
                 station = [0] * 96
             if any(value not in (0, 1) for value in station):
                 raise ValueError(f"PSRC {veh_id} {date}: invalid charging-station flag")
-            if any(flag and status != 2 for flag, status in zip(station, profile_statuses[profile_id])):
+            if any(
+                bool(flag) != (status == 3)
+                for flag, status in zip(station, profile_statuses[profile_id])
+            ):
                 raise ValueError(
-                    f"PSRC {veh_id} {date}: charging station is marked while not parked"
+                    f"PSRC {veh_id} {date}: status 3 must match charging-station flags"
                 )
             if sum(station) != timesteps_at_station:
                 raise ValueError(
