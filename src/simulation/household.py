@@ -126,14 +126,14 @@ class Household:
                 self.bess.discharge(-power, duration_hours)
 
         if self.ev1 and "ev1_power" in controls:
-            if (self.ev1.at_home or self.ev1.at_charging_station):
+            if self.ev1.status in (EV.STATE_AT_HOME, EV.STATE_AT_CHARGING_STATION):
                 power = self.controls["ev1_power"]
                 if power > 0:
                     self.ev1.charge(power, duration_hours)
                 # EVs cannot discharge to the grid in this model
 
         if self.ev2 and "ev2_power" in controls:
-            if (self.ev2.at_home or self.ev2.at_charging_station):
+            if self.ev2.status in (EV.STATE_AT_HOME, EV.STATE_AT_CHARGING_STATION):
                 power = self.controls["ev2_power"]
                 if power > 0:
                     self.ev2.charge(power, duration_hours)
@@ -365,12 +365,12 @@ class Household:
 
         # Charging-station EV charging should affect cost but not household net load.
         ev1_station_cost = 0.0
-        if self.ev1 and self.ev1.at_charging_station and not self.ev1.at_home:
+        if self.ev1 and self.ev1.status == EV.STATE_AT_CHARGING_STATION:
             ev1_station_power = max(0.0, self.controls.get("ev1_power", 0.0))
             ev1_station_cost = ev1_station_power * self.ev1.buy_price
 
         ev2_station_cost = 0.0
-        if self.ev2 and self.ev2.at_charging_station and not self.ev2.at_home:
+        if self.ev2 and self.ev2.status == EV.STATE_AT_CHARGING_STATION:
             ev2_station_power = max(0.0, self.controls.get("ev2_power", 0.0))
             ev2_station_cost = ev2_station_power * self.ev2.buy_price
 
@@ -381,8 +381,8 @@ class Household:
         base_load = self.base_load if self.base_load else 0.0
         pv_generation = self.pv_gen
         bess_load = self.controls.get("bess_power", 0.0) if self.bess else 0.0
-        ev1_load = self.controls.get("ev1_power", 0.0) if self.ev1 and self.ev1.at_home else 0.0
-        ev2_load = self.controls.get("ev2_power", 0.0) if self.ev2 and self.ev2.at_home else 0.0
+        ev1_load = self.controls.get("ev1_power", 0.0) if self.ev1 and self.ev1.status == EV.STATE_AT_HOME else 0.0
+        ev2_load = self.controls.get("ev2_power", 0.0) if self.ev2 and self.ev2.status == EV.STATE_AT_HOME else 0.0
         return base_load + bess_load + ev1_load + ev2_load - pv_generation
 
     @property

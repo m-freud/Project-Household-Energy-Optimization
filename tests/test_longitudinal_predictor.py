@@ -159,6 +159,19 @@ def test_ev_models_are_selected_by_vehicle_id_and_station_is_only_used_when_need
     assert predictions["ev2_at_charging_station"] == [0, 0, 0]
 
 
+def test_longitudinal_predictor_accepts_canonical_station_state(tmp_path):
+    predictor = _predictor(tmp_path)
+    predictor._ev_status_models_by_vehicle["vehicle-a"] = SequenceModel([])
+    predictor._ev_station_models_by_vehicle["vehicle-a"] = None
+    household = _household()
+    household.ev1.status = 3
+
+    predictions = predictor.predict_ev_status(household, horizon=1, ev_key="ev1")
+
+    assert predictions["ev1_at_home"] == [0]
+    assert predictions["ev1_at_charging_station"] == [1]
+
+
 def test_missing_station_model_fails_if_runtime_workday_requires_it(tmp_path):
     predictor = _predictor(tmp_path)
     predictor._ev_status_models_by_vehicle["vehicle-a"] = SequenceModel([2])

@@ -507,23 +507,27 @@ class Simulation:
         if pv:
             pv.generation = profiles["pv_gen"][profile_time_index]
 
-        # update ev1
-        if ev1:
-            ev1.load = profiles["ev1_load"][profile_time_index]
-            ev1.status = int(profiles["ev1_status"][profile_time_index])
-            ev1.at_home = profiles["ev1_at_home"][profile_time_index] > 0
-            ev1.at_charging_station = profiles["ev1_at_charging_station"][profile_time_index] > 0
-            ev1.buy_price = profiles["ev1_buy_price"][profile_time_index]
-            ev1.max_charge = profiles["ev1_max_charge"][profile_time_index]
+        for ev_num, ev in (("1", ev1), ("2", ev2)):
+            if ev is None:
+                continue
+            status = int(profiles[f"ev{ev_num}_status"][profile_time_index])
+            at_home = profiles[f"ev{ev_num}_at_home"][profile_time_index]
+            at_station = profiles[
+                f"ev{ev_num}_at_charging_station"
+            ][profile_time_index]
+            if at_home not in (0, 1) or at_station not in (0, 1):
+                raise ValueError(f"EV{ev_num} availability flags must be binary")
+            if bool(at_home) != (status == EV.STATE_AT_HOME):
+                raise ValueError(f"EV{ev_num} home flag does not match state {status}")
+            if bool(at_station) != (status == EV.STATE_AT_CHARGING_STATION):
+                raise ValueError(
+                    f"EV{ev_num} charging-station flag does not match state {status}"
+                )
 
-        # update ev2
-        if ev2:
-            ev2.load = profiles["ev2_load"][profile_time_index]
-            ev2.status = int(profiles["ev2_status"][profile_time_index])
-            ev2.at_home = profiles["ev2_at_home"][profile_time_index] > 0
-            ev2.at_charging_station = profiles["ev2_at_charging_station"][profile_time_index] > 0
-            ev2.buy_price = profiles["ev2_buy_price"][profile_time_index]
-            ev2.max_charge = profiles["ev2_max_charge"][profile_time_index]
+            ev.status = status
+            ev.load = profiles[f"ev{ev_num}_load"][profile_time_index]
+            ev.buy_price = profiles[f"ev{ev_num}_buy_price"][profile_time_index]
+            ev.max_charge = profiles[f"ev{ev_num}_max_charge"][profile_time_index]
 
         # update buy / sell prices
         household.buy_price = profiles["buy_price"][profile_time_index]

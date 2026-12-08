@@ -93,7 +93,7 @@ def test_mpc_predicts_only_through_end_of_day_and_masks_tail_drive(
 
     controller._ensure_compiled_problem = skip_problem_compilation
 
-    controller.set_controls(household, default_scenario)
+    controller.set_controls(household)
 
     assert predictor.requested_horizon == expected_horizon
     expected_drive_load = np.zeros(96)

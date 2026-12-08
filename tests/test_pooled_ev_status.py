@@ -68,10 +68,25 @@ def test_non_work_days_never_call_the_station_model():
     assert predictions["ev1_at_charging_station"] == [0, 0]
 
 
+def test_pooled_predictor_maps_current_station_state_for_legacy_classifier():
+    household = _household(True)
+    household.ev1.status = 3
+
+    predictions = predict_pooled_ev_status(
+        status_model=SequenceModel([]),
+        station_model=None,
+        household=household,
+        horizon=1,
+        ev_key="ev1",
+    )
+
+    assert predictions["ev1_status"] == [2]
+    assert predictions["ev1_at_charging_station"] == [1]
+
+
 def test_parked_without_station_does_not_consume_driving_energy():
     household = _household(True)
     household.ev1.status = 2
-    household.ev1.at_home = False
     household.ev1.load = 2.0
     initial_soc = household.ev1.soc
 

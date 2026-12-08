@@ -22,6 +22,7 @@ from src.simulation.controllers.mpc.predictors.ml.single_step.helpers.pooled_ev_
     STATION_FEATURES,
 )
 from src.simulation.controllers.mpc.predictors.ml.shared_helpers._ev_status import (
+    _to_legacy_ev_classifier_status,
     _build_ev_channel_neutral_features,
     _build_ev_station_features,
 )
@@ -232,7 +233,7 @@ class LongitudinalMLPredictor(AnchoredMLPredictor[XGBRegressor, XGBClassifier]):
             if station_model is not None
             else []
         )
-        current_status = int(ev.status)
+        current_status = _to_legacy_ev_classifier_status(int(ev.status))
         current_station = int(ev.at_charging_station)
         if current_status not in (0, 1, 2):
             raise ValueError(f"{ev_key} has invalid current status {current_status}")
@@ -243,7 +244,7 @@ class LongitudinalMLPredictor(AnchoredMLPredictor[XGBRegressor, XGBClassifier]):
 
         current_timestep = int(household.current_timestep)
         status_history = [
-            int(value)
+            _to_legacy_ev_classifier_status(int(value))
             for step, value in sorted(
                 household.history.get(f"{ev_key}_status", {}).items()
             )

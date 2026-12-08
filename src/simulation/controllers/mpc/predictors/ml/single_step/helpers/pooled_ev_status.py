@@ -7,6 +7,7 @@ from src.simulation.controllers.mpc.predictors.ml.model_interface import (
 from src.simulation.controllers.mpc.predictors.ml.shared_helpers._ev_status import (
     _build_ev_channel_neutral_features,
     _build_ev_station_features,
+    _to_legacy_ev_classifier_status,
 )
 from src.simulation.household import Household
 
@@ -52,7 +53,7 @@ def _predict_single_ev(
         else []
     )
 
-    current_status = int(ev.status)
+    current_status = _to_legacy_ev_classifier_status(int(ev.status))
     current_station = int(ev.at_charging_station)
     if current_status not in (0, 1, 2):
         raise ValueError(f"{ev_key} has invalid current status {current_status}")
@@ -63,7 +64,7 @@ def _predict_single_ev(
 
     current_timestep = int(household.current_timestep)
     status_history = [
-        int(value)
+        _to_legacy_ev_classifier_status(int(value))
         for _, value in sorted(
             household.history.get(f"{ev_key}_status", {}).items()
         )

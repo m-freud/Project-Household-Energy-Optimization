@@ -1,5 +1,11 @@
 
 class EV:
+    STATE_AT_HOME = 0
+    STATE_DRIVING = 1
+    STATE_IDLE = 2
+    STATE_AT_CHARGING_STATION = 3
+    VALID_STATES = frozenset(range(4))
+
     def __init__(
             self,
             capacity,
@@ -19,18 +25,43 @@ class EV:
         self.efficiency = efficiency  # as a decimal
         self._soc = soc  # state of charge in kWh
         self.load = load  # current load in kW
-        self.at_home: bool = at_home  # boolean
-        self.at_charging_station: bool = at_charging_station  # boolean
-        self.status: int = (
+        if at_home and at_charging_station:
+            raise ValueError("An EV cannot be at home and at a charging station")
+        self.status = (
             int(status)
             if status is not None
-            else (0 if at_home else 2 if at_charging_station else 1)
+            else (
+                self.STATE_AT_HOME
+                if at_home
+                else self.STATE_AT_CHARGING_STATION
+                if at_charging_station
+                else self.STATE_IDLE
+            )
         )
         self.buy_price = 0.0  # current (white) power price for charging
         self.name = name
         self.default_drive_load = 0.0  # default load when driving (kW), used for prediction when no history is available
         self.max_home_charge = 0.0  # max charging power at home (kW)
         self.max_station_charge = 0.0  # max charging power at public station (kW)
+
+    @property
+    def status(self) -> int:
+        return self._status
+
+    @status.setter
+    def status(self, value: int) -> None:
+        status = int(value)
+        if status != value or status not in self.VALID_STATES:
+            raise ValueError(f"Invalid EV state: {value}")
+        self._status = status
+
+    @property
+    def at_home(self) -> bool:
+        return self.status == self.STATE_AT_HOME
+
+    @property
+    def at_charging_station(self) -> bool:
+        return self.status == self.STATE_AT_CHARGING_STATION
 
 
     def charge(self, power, duration_hours):

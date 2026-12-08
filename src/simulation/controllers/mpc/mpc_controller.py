@@ -1,5 +1,6 @@
 import cvxpy as cp
 import numpy as np
+from collections.abc import Sequence
 from typing import cast
 from cvxpy.constraints.constraint import Constraint
 from src.simulation.scenarios.scenario import Scenario
@@ -7,6 +8,28 @@ from src.simulation.controllers.base_controller import BaseController
 from src.simulation.household import Household
 from src.simulation.controllers.mpc.predictors.base_predictor import BasePredictor
 from src.simulation.controllers.mpc.config.device_buffer_config import DeviceBufferConfig
+
+
+def _ev_state_masks(
+    status_profile: Sequence[int] | None,
+    home_profile: Sequence[float],
+    station_profile: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if status_profile is None:
+        home_mask = np.asarray([value > 0 for value in home_profile], dtype=float)
+        station_mask = np.asarray([value > 0 for value in station_profile], dtype=float)
+        availability = np.maximum(home_mask, station_mask)
+        return home_mask, station_mask, 1.0 - availability
+
+    states = np.asarray(status_profile, dtype=float)
+    if not np.isin(states, (0, 1, 2, 3)).all():
+        raise ValueError("EV status predictions must contain only states 0 through 3")
+    home_mask = (states == 0).astype(float)
+    station_flags = np.asarray([value > 0 for value in station_profile], dtype=bool)
+    station_mask = np.logical_or(states == 3, station_flags).astype(float)
+    if np.logical_and(home_mask, station_mask).any():
+        raise ValueError("EV cannot be predicted at home and at a charging station")
+    return home_mask, station_mask, (states == 1).astype(float)
 
 
 class MPCController(BaseController):
@@ -376,9 +399,7 @@ class MPCController(BaseController):
             )
 
         if household.ev1:
-            ev1_home_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev1_home_profile], dtype=float)
-            ev1_station_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev1_station_profile], dtype=float)
-            ev1_availability = np.maximum(ev1_home_mask, ev1_station_mask)
+            ev1_status_profile = None
             if "ev1_status" in predictions:
                 ev1_status_profile = self._prediction_series(
                     predictions,
@@ -386,9 +407,12 @@ class MPCController(BaseController):
                     planning_horizon,
                     default=household.ev1.status,
                 )
-                ev1_driving = np.asarray(ev1_status_profile, dtype=int) == 1
-            else:
-                ev1_driving = 1.0 - ev1_availability
+            ev1_home_mask, ev1_station_mask, ev1_driving = _ev_state_masks(
+                ev1_status_profile,
+                ev1_home_profile,
+                ev1_station_profile,
+            )
+            ev1_availability = np.maximum(ev1_home_mask, ev1_station_mask)
             ev1_drive_load = (
                 np.asarray(ev1_load_profile, dtype=float) * ev1_driving * tail_mask
             )
@@ -413,9 +437,7 @@ class MPCController(BaseController):
             )
 
         if household.ev2:
-            ev2_home_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev2_home_profile], dtype=float)
-            ev2_station_mask = np.asarray([1.0 if value > 0 else 0.0 for value in ev2_station_profile], dtype=float)
-            ev2_availability = np.maximum(ev2_home_mask, ev2_station_mask)
+            ev2_status_profile = None
             if "ev2_status" in predictions:
                 ev2_status_profile = self._prediction_series(
                     predictions,
@@ -423,9 +445,12 @@ class MPCController(BaseController):
                     planning_horizon,
                     default=household.ev2.status,
                 )
-                ev2_driving = np.asarray(ev2_status_profile, dtype=int) == 1
-            else:
-                ev2_driving = 1.0 - ev2_availability
+            ev2_home_mask, ev2_station_mask, ev2_driving = _ev_state_masks(
+                ev2_status_profile,
+                ev2_home_profile,
+                ev2_station_profile,
+            )
+            ev2_availability = np.maximum(ev2_home_mask, ev2_station_mask)
             ev2_drive_load = (
                 np.asarray(ev2_load_profile, dtype=float) * ev2_driving * tail_mask
             )

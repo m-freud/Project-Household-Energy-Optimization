@@ -7,6 +7,12 @@ from src.simulation.controllers.mpc.predictors.ml.shared_helpers._misc import (
 )
 
 
+def _to_legacy_ev_classifier_status(status: int) -> int:
+    if status not in (0, 1, 2, 3):
+        raise ValueError(f"Unexpected EV state: {status}")
+    return 2 if status == 3 else status
+
+
 def _build_ev_channel_neutral_features(
     ev_status_data: dict,
     required_features: Collection[str] | None = None,
