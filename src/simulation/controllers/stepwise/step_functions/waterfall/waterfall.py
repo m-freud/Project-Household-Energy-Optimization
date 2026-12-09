@@ -117,7 +117,7 @@ def _is_profitable_discharge(
     return current_buy_price > effective_cost
 
 
-def waterfall_policy(household: Household, scenario: Scenario|None = None) -> dict:
+def waterfall_control(household: Household, scenario: Scenario|None = None) -> dict:
     """
     Waterfall policy.
 

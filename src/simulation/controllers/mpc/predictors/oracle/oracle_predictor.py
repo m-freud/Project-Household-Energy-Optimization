@@ -14,22 +14,16 @@ class OraclePredictor(BasePredictor):
 
     def predict_ev_status(self, household: Household, horizon: int, ev_key: str|None = None) -> dict[str, list[int]]:
         profiles = household.oracle_profiles
-        start = max(0, min(len(profiles.get("ev1_at_home", [])), household.current_timestep - 1))
+        start = max(0, min(len(profiles.get("ev1_status", [])), household.current_timestep - 1))
 
         predictions = {
             "ev1_status": profiles.get("ev1_status", [])[start:start + horizon],
-            "ev1_at_home": profiles.get("ev1_at_home", [])[start:start + horizon], # len 96
-            "ev1_at_charging_station": profiles.get("ev1_at_charging_station", [])[start:start + horizon],
             "ev2_status": profiles.get("ev2_status", [])[start:start + horizon],
-            "ev2_at_home": profiles.get("ev2_at_home", [])[start:start + horizon],
-            "ev2_at_charging_station": profiles.get("ev2_at_charging_station", [])[start:start + horizon],
         }
 
         if ev_key in ["ev1", "ev2"]:
             predictions = {
                 f"{ev_key}_status": predictions[f"{ev_key}_status"],
-                f"{ev_key}_at_home": predictions[f"{ev_key}_at_home"],
-                f"{ev_key}_at_charging_station": predictions[f"{ev_key}_at_charging_station"],
             }
 
         for key, values in list(predictions.items()):
@@ -64,10 +58,6 @@ class OraclePredictor(BasePredictor):
             "ev2_load": profiles.get("ev2_load", []),
             "ev1_status": profiles.get("ev1_status", []),
             "ev2_status": profiles.get("ev2_status", []),
-            "ev1_at_home": profiles.get("ev1_at_home", []),
-            "ev1_at_charging_station": profiles.get("ev1_at_charging_station", []),
-            "ev2_at_home": profiles.get("ev2_at_home", []),
-            "ev2_at_charging_station": profiles.get("ev2_at_charging_station", []),
             "buy_price": profiles.get("buy_price", []),
             "sell_price": profiles.get("sell_price", []),
             "ev1_buy_price": profiles.get("ev1_buy_price", []),

@@ -16,9 +16,9 @@ from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_p
 from src.simulation.controllers.mpc.predictors.ml.single_step.single_step_ml_predictor import SingleStepMLPredictor as RecursiveMLPredictor
 from src.simulation.controllers.mpc.predictors.oracle.oracle_predictor import OraclePredictor
 from src.simulation.controllers.stepwise.step_functions.basic_examples import no_control
-from src.simulation.controllers.stepwise.step_functions.linear.linear import even_linear_policy, fast_charge_policy
-from src.simulation.controllers.stepwise.step_functions.linear.price_aware_linear import price_aware_linear
-from src.simulation.controllers.stepwise.step_functions.waterfall.waterfall import waterfall_policy
+from src.simulation.controllers.stepwise.step_functions.linear.linear import even_linear_control, fast_charge_control
+from src.simulation.controllers.stepwise.step_functions.linear.price_aware_linear import price_aware_linear_control
+from src.simulation.controllers.stepwise.step_functions.waterfall.waterfall import waterfall_control
 from src.simulation.controllers.stepwise.stepwise_controller import StepwiseController
 from src.simulation.household import Household
 from src.simulation.scenarios.scenario import Scenario
@@ -221,13 +221,13 @@ def build_controller_factories(
     factories: dict[str, Callable[[Household, Scenario], BaseController]] = {}
     function_controllers = {
         "no_control": no_control,
-        "fast_charge": fast_charge_policy,
-        "even_linear": even_linear_policy,
+        "fast_charge": fast_charge_control,
+        "even_linear": even_linear_control,
         "price_aware_linear": partial(
-            price_aware_linear,
+            price_aware_linear_control,
             base_behaviour="even_linear",
         ),
-        "waterfall": waterfall_policy,
+        "waterfall": waterfall_control,
     }
     for name, step_function in function_controllers.items():
         if name in selected_names:

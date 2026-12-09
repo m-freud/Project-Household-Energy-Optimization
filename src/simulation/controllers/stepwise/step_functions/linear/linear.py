@@ -9,7 +9,7 @@ def get_next_target(current_timestep: int, target_soc_dict: dict[int, float]) ->
     return target_soc, deadline
 
 
-def even_linear_policy(household: Household, scenario: Scenario|None = None) -> dict:
+def even_linear_control(household: Household, scenario: Scenario|None = None) -> dict:
     # Reach target by charging evenly. Naive baseline. 
     controls = {
         "ev1_power": 0.0,
@@ -75,7 +75,7 @@ def even_linear_policy(household: Household, scenario: Scenario|None = None) -> 
     return controls
 
 
-def fast_charge_policy(household: Household, scenario: Scenario|None = None) -> dict:
+def fast_charge_control(household: Household, scenario: Scenario|None = None) -> dict:
     # Just charge to target as fast as possible. Naive baseline.
     controls = {
         "ev1_power": 0.0,

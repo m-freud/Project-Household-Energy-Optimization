@@ -1,6 +1,6 @@
 from src.simulation.household import Household
 from src.simulation.scenarios.scenario import Scenario
-from src.simulation.controllers.stepwise.step_functions.linear.linear import even_linear_policy, fast_charge_policy
+from src.simulation.controllers.stepwise.step_functions.linear.linear import even_linear_control, fast_charge_control
 from src.simulation.controllers.stepwise.step_functions.basic_examples import no_control as no_control_policy
 from src.runtime_config import RuntimeConfig
 
@@ -80,7 +80,7 @@ def _even_bess_power_to_target(
     return 0.0
 
 
-def price_aware_linear(
+def price_aware_linear_control(
     household: Household,
     scenario: Scenario|None = None,
     base_behaviour: str = "no_control",
@@ -98,14 +98,14 @@ def price_aware_linear(
         scenario = household.scenario
 
     if base_behaviour == "even_linear":
-        controls = even_linear_policy(household, scenario)
+        controls = even_linear_control(household, scenario)
     elif base_behaviour == "no_control":
         controls = no_control_policy(household, scenario)
     else:
         raise ValueError("base_behaviour must be 'no_control' or 'even_linear'")
 
-    even_controls = even_linear_policy(household, scenario)
-    fast_controls = fast_charge_policy(household, scenario)
+    even_controls = even_linear_control(household, scenario)
+    fast_controls = fast_charge_control(household, scenario)
     timestep = household.current_timestep
 
     for power_key, ev, ev_scenario in [
