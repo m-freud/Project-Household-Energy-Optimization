@@ -12,5 +12,5 @@ class StepwiseController(BaseController):
         super().__init__(name)
         self.step_function = step_function
 
-    def set_controls(self, household: Household, scenario: Scenario, *args, **kwargs):
+    def set_controls(self, household: Household, scenario: Scenario | None = None, *args, **kwargs):
         return self.step_function(household, scenario, *args, **kwargs)

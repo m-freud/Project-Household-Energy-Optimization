@@ -93,22 +93,13 @@ def test_simulation_syncs_state_and_checks_availability_profiles():
 
 
 def test_mpc_uses_all_four_states_for_location_and_drive_masks():
-    home, station, driving = _ev_state_masks(
-        [0, 1, 2, 3],
-        [1, 0, 0, 0],
-        [0, 0, 0, 1],
-    )
+    home, station, driving = _ev_state_masks([0, 1, 2, 3])
 
     np.testing.assert_array_equal(home, [1.0, 0.0, 0.0, 0.0])
     np.testing.assert_array_equal(station, [0.0, 0.0, 0.0, 1.0])
     np.testing.assert_array_equal(driving, [0.0, 1.0, 0.0, 0.0])
 
-    _, legacy_station, _ = _ev_state_masks([2], [0], [1])
-    np.testing.assert_array_equal(legacy_station, [1.0])
-
 
 def test_mpc_rejects_invalid_or_conflicting_ev_state_predictions():
     with pytest.raises(ValueError, match="states 0 through 3"):
-        _ev_state_masks([4], [0], [0])
-    with pytest.raises(ValueError, match="cannot be predicted"):
-        _ev_state_masks([0], [1], [1])
+        _ev_state_masks([4])

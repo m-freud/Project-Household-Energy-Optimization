@@ -12,21 +12,16 @@ from src.simulation.controllers.mpc.config.device_buffer_config import DeviceBuf
 
 def _ev_state_masks(
     status_profile: Sequence[int] | None,
-    home_profile: Sequence[float],
-    station_profile: Sequence[float],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if status_profile is None:
-        home_mask = np.asarray([value > 0 for value in home_profile], dtype=float)
-        station_mask = np.asarray([value > 0 for value in station_profile], dtype=float)
-        availability = np.maximum(home_mask, station_mask)
-        return home_mask, station_mask, 1.0 - availability
-
-    states = np.asarray(status_profile, dtype=float)
+        # No prediction available: fall back to all-home (status 0)
+        states = np.zeros(96, dtype=float)
+    else:
+        states = np.asarray(status_profile, dtype=float)
     if not np.isin(states, (0, 1, 2, 3)).all():
         raise ValueError("EV status predictions must contain only states 0 through 3")
     home_mask = (states == 0).astype(float)
-    station_flags = np.asarray([value > 0 for value in station_profile], dtype=bool)
-    station_mask = np.logical_or(states == 3, station_flags).astype(float)
+    station_mask = (states == 3).astype(float)
     if np.logical_and(home_mask, station_mask).any():
         raise ValueError("EV cannot be predicted at home and at a charging station")
     return home_mask, station_mask, (states == 1).astype(float)
@@ -321,10 +316,6 @@ class MPCController(BaseController):
         pv_generation = household.pv_gen
         buy_price = household.buy_price
         sell_price = household.sell_price
-        ev1_at_home = household.ev1_at_home
-        ev2_at_home = household.ev2_at_home
-        ev1_at_charging_station = household.ev1_at_charging_station
-        ev2_at_charging_station = household.ev2_at_charging_station
         ev1_load = household.ev1_load
         ev2_load = household.ev2_load
 
@@ -366,10 +357,6 @@ class MPCController(BaseController):
         pv_profile = self._prediction_series(predictions, "pv_gen", planning_horizon, default=pv_generation)
         ev1_load_profile = self._prediction_series(predictions, "ev1_load", planning_horizon, default=ev1_load)
         ev2_load_profile = self._prediction_series(predictions, "ev2_load", planning_horizon, default=ev2_load)
-        ev1_home_profile = self._prediction_series(predictions, "ev1_at_home", planning_horizon, default=1.0 if ev1_at_home else 0.0)
-        ev2_home_profile = self._prediction_series(predictions, "ev2_at_home", planning_horizon, default=1.0 if ev2_at_home else 0.0)
-        ev1_station_profile = self._prediction_series(predictions, "ev1_at_charging_station", planning_horizon, default=1.0 if ev1_at_charging_station else 0.0)
-        ev2_station_profile = self._prediction_series(predictions, "ev2_at_charging_station", planning_horizon, default=1.0 if ev2_at_charging_station else 0.0)
         ev1_max_charge_profile = self._prediction_series(predictions, "ev1_max_charge", planning_horizon, default=household.ev1.max_charge if household.ev1 else 0.0)
         ev2_max_charge_profile = self._prediction_series(predictions, "ev2_max_charge", planning_horizon, default=household.ev2.max_charge if household.ev2 else 0.0)
         buy_price_profile = self._prediction_series(predictions, "buy_price", planning_horizon, default=buy_price)
@@ -409,8 +396,6 @@ class MPCController(BaseController):
                 )
             ev1_home_mask, ev1_station_mask, ev1_driving = _ev_state_masks(
                 ev1_status_profile,
-                ev1_home_profile,
-                ev1_station_profile,
             )
             ev1_availability = np.maximum(ev1_home_mask, ev1_station_mask)
             ev1_drive_load = (
@@ -447,8 +432,6 @@ class MPCController(BaseController):
                 )
             ev2_home_mask, ev2_station_mask, ev2_driving = _ev_state_masks(
                 ev2_status_profile,
-                ev2_home_profile,
-                ev2_station_profile,
             )
             ev2_availability = np.maximum(ev2_home_mask, ev2_station_mask)
             ev2_drive_load = (
