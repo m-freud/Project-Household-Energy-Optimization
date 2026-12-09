@@ -69,22 +69,6 @@ class ScenarioMetadata:
     description: str
 
 
-FIXED_SOC_ALLOWED_RANGE = (0.2, 0.8)
-FIXED_BESS_FINAL_TARGET = 0.5
-
-START_SOC_LEVELS = {
-    "low": 0.1,
-    "mid": 0.5,
-    "high": 0.8,
-}
-
-EV_TARGET_PROFILES = {
-    "relaxed": {32: 0.35, 64: 0.5, 96: 0.8},
-    "stressed": {32: 0.6, 64: 0.75, 96: 0.9},
-}
-
-
-
 DEFAULT_SOC_RANGE = (0.2, 0.8)
 LOW = DEFAULT_SOC_RANGE[0]
 MID = 0.5
@@ -154,7 +138,6 @@ scenarios = {
     ),
 }
 
-scenarios["default_scenario"] = scenarios["02_default_benchmark"]
 default_scenario = scenarios["02_default_benchmark"]
 
 
