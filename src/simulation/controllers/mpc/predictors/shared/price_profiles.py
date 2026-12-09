@@ -89,12 +89,43 @@ def predict_ev_buy_price(
     household: Household,
     horizon: int,
     ev_status: dict[str, list[int]],
-    grid_prices: dict[str, list[float]] | None = None,
 ) -> dict[str, list[float]]:
-    if grid_prices is None:
-        grid_prices = predict_grid_prices(household, horizon)
-    station_prices = {
-        "ev1": household.ev1_station_buy_price,
-        "ev2": household.ev2_station_buy_price,
+    """Compose EV buy prices from predicted EV status.
+
+    Rule:
+    - status 0 (home)   -> household grid buy price
+    - status 3 (station)-> station buy price
+    - otherwise        -> 0.0 (EV not available)
+    """
+
+    if len(ev_status["ev1_status"]) < horizon or len(ev_status["ev2_status"]) < horizon:
+        raise ValueError(f"EV status predictions are shorter than the requested horizon: {horizon}")
+
+    ev1_buy: list[float] = []
+    ev2_buy: list[float] = []
+
+    for i in range(horizon):
+        s1 = ev_status["ev1_status"][i]
+        s2 = ev_status["ev2_status"][i]
+
+        if s1 == 0:
+            ev1_price = household.buy_price
+        elif s1 == 3:
+            ev1_price = household.ev1_station_buy_price
+        else:
+            ev1_price = 0.0
+
+        if s2 == 0:
+            ev2_price = household.buy_price
+        elif s2 == 3:
+            ev2_price = household.ev2_station_buy_price
+        else:
+            ev2_price = 0.0
+
+        ev1_buy.append(float(ev1_price))
+        ev2_buy.append(float(ev2_price))
+
+    return {
+        "ev1_buy_price": ev1_buy,
+        "ev2_buy_price": ev2_buy,
     }
-    return compose_ev_buy_prices(horizon, ev_status, grid_prices, station_prices)

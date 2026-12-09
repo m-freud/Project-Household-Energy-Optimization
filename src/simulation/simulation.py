@@ -135,7 +135,12 @@ def _run_household_worker(
                     flush=True,
                 )
 
-            sim.step(household, controller, scenario, duration_hours=sim.duration_hours, time=t)
+            sim.step(
+                household=household,
+                controller=controller,
+                duration_hours=sim.duration_hours,
+                time=t
+                )
 
         return {
             "run_id": run_context.run_id,
@@ -479,13 +484,13 @@ class Simulation:
             self,
             household: Household,
             controller: BaseController,
-            scenario: Scenario,
+            # scenario: Scenario,
             duration_hours: float = 0.25,
             time=1,
         ):
         self.current_timestep = time
         self.update_household_inputs(household)
-        controls = controller.set_controls(household, scenario)
+        controls = controller.set_controls(household) #, scenario)
         household.apply_controls(controls, duration_hours=duration_hours)
         household.update_history()
 
@@ -548,7 +553,12 @@ class Simulation:
         print(f"running household {household_id} in scenario {scenario.name} with controller {controller.name}, run_id = {current_run_id}")
 
         for t in range(start_time, self.num_timesteps + 1):
-            self.step(household, controller, scenario, duration_hours=self.duration_hours, time=t)
+            self.step(
+                household=household,
+                controller=controller,
+                duration_hours=self.duration_hours,
+                time=t
+                )
 
         if write_results_to_sqlite:
             load_household_history_to_sqlite(
