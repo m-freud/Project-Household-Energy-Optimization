@@ -31,9 +31,9 @@ IDENTIFIER_COLUMNS = {
     "next_value",
     "time_at_station",
 }
-TARGET_PATTERN = re.compile(r"(?:y|station_y)\d+")
+TARGET_PATTERN = re.compile(r"y\d+")
 BASE_PARAMS: dict[str, Any] = {"random_state": 42, "n_jobs": -1}
-Dataset = Literal["load", "pv", "ev", "ev_station"]
+Dataset = Literal["load", "pv", "ev"]
 
 
 def _read_load_split(split: str) -> pd.DataFrame:
@@ -129,9 +129,8 @@ def _read_best_params(dataset: Dataset, horizon: int | None) -> dict[str, Any]:
             TUNING_ROOT / dataset / f"step_{horizon}" / "best_params.json"
         )
     else:
-        tuning_target = "ev" if dataset == "ev_station" else dataset
         best_path = (
-            TUNING_ROOT / tuning_target / "lateral" / "y1" / "best_params.json"
+            TUNING_ROOT / dataset / "lateral" / "y1" / "best_params.json"
         )
     if not best_path.is_file():
         raise FileNotFoundError(
@@ -187,8 +186,6 @@ def _target_column(dataset: Dataset, horizon: int | None) -> str:
         if horizon not in supported_horizons:
             raise ValueError(f"Unsupported direct target: {dataset} t+{horizon}")
         return f"y{horizon}"
-    if dataset == "ev_station":
-        return "station_y1"
     return "y1"
 
 
@@ -202,17 +199,10 @@ def _make_model(
             objective="reg:squarederror",
             **params,
         )
-    if dataset == "ev_station":
-        return XGBClassifier(
-            **BASE_PARAMS,
-            objective="binary:logistic",
-            eval_metric="logloss",
-            **params,
-        )
     return XGBClassifier(
         **BASE_PARAMS,
         objective="multi:softprob",
-        num_class=3,
+        num_class=4,
         eval_metric="mlogloss",
         **params,
     )
@@ -229,10 +219,6 @@ def _fit_and_save(
     if target_column not in frame.columns:
         raise ValueError(f"{dataset} training data is missing '{target_column}'")
     valid = frame[target_column].ne(-1)
-    if dataset == "ev_station":
-        if "work_day" not in frame.columns:
-            raise ValueError("EV charging-station training data is missing 'work_day'")
-        valid &= frame["work_day"].eq(1)
     selected = frame.loc[valid]
     if selected.empty:
         raise ValueError(f"No valid training rows for {dataset} {target_column}")
@@ -240,9 +226,9 @@ def _fit_and_save(
     targets = selected[target_column]
     if inputs.isna().any().any() or targets.isna().any():
         raise ValueError(f"Missing values in {dataset} training data for {target_column}")
-    if dataset == "ev_station" and set(targets.unique()) != {0, 1}:
+    if dataset == "ev" and set(targets.unique()) != {0, 1, 2, 3}:
         raise ValueError(
-            "EV charging-station training data must contain both binary classes"
+            "EV status training data must contain all four states 0, 1, 2, and 3"
         )
     non_numeric = [
         column
@@ -261,10 +247,6 @@ def _fit_and_save(
     elif horizon is None and dataset == "ev":
         output_paths = [
             MODEL_ROOT / "ev" / "lateral" / "y1" / "status.json"
-        ]
-    elif horizon is None:
-        output_paths = [
-            MODEL_ROOT / "ev" / "lateral" / "y1" / "charging_station.json"
         ]
     else:
         output_paths = [
@@ -336,21 +318,6 @@ def train_selected_models(
                 horizon,
                 params,
             )
-        if dataset == "ev":
-            station_training, station_features = _read_and_rebuild(
-                "ev_station",
-                pv_ev_hypam_sweep._get_feature_columns(raw_training, "ev_station"),
-            )
-            station_params = _read_best_params("ev_station", None)
-            _fit_and_save(
-                "ev_station",
-                station_training,
-                station_features,
-                None,
-                station_params,
-            )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -361,7 +328,7 @@ def main() -> None:
     parser.add_argument(
         "--targets",
         nargs="+",
-        choices=("load", "pv", "ev", "ev_station"),
+        choices=("load", "pv", "ev"),
         default=["load", "pv", "ev"],
         help="Targets to train (default: load, PV, and pooled EV models).",
     )
@@ -374,12 +341,6 @@ def main() -> None:
         "--all-horizons",
         action="store_true",
         help="Train all configured direct horizons for load and/or PV.",
-    )
-    parser.add_argument(
-        "--horizon",
-        type=int,
-        choices=LOAD_DIRECT_HORIZONS,
-        help="Train only this direct load horizon; use together with --targets load.",
     )
     args = parser.parse_args()
     train_selected_models(

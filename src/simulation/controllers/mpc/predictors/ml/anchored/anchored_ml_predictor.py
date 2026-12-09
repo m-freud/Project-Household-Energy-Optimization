@@ -35,7 +35,6 @@ class AnchoredMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
             ev1_model_bank: dict[int, TClassifier],
             ev2_model_bank: dict[int, TClassifier],
             ev_status_model: TClassifier | None = None,
-            ev_station_model: TClassifier | None = None,
 
             base_load_interpolation: str = "linear",
             pv_gen_interpolation: str = "linear",
@@ -48,7 +47,6 @@ class AnchoredMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
         self.ev1_model_bank = ev1_model_bank
         self.ev2_model_bank = ev2_model_bank
         self.ev_status_model = ev_status_model
-        self.ev_station_model = ev_station_model
         self.base_load_interpolation = base_load_interpolation
         self.pv_gen_interpolation = pv_gen_interpolation
         self.ev1_interpolation = ev1_interpolation
@@ -58,15 +56,16 @@ class AnchoredMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
         if self.ev_status_model is not None:
             return predict_pooled_ev_status(
                 status_model=self.ev_status_model,
-                station_model=self.ev_station_model,
                 household=household,
                 horizon=horizon,
                 ev_key=ev_key,
             )
-        if self.ev1_model_bank is None and self.ev2_model_bank is None:
+        if not self.ev1_model_bank and not self.ev2_model_bank:
             return {
+                "ev1_status": [0] * horizon,
                 "ev1_at_home": [0] * horizon,
                 "ev1_at_charging_station": [0] * horizon,
+                "ev2_status": [0] * horizon,
                 "ev2_at_home": [0] * horizon,
                 "ev2_at_charging_station": [0] * horizon,
             }

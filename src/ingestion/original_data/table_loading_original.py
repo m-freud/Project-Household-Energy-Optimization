@@ -174,9 +174,13 @@ def add_combined_ev_states():
                 or not at_station.isin((0, 1)).all()
             ):
                 raise ValueError(f"{source_home} and {source_station} must contain binary values")
-            if (at_home.eq(1) & at_station.eq(1)).any():
-                raise ValueError(
-                    f"{source_home} and {source_station} cannot both be 1 for {column}"
+            overlap = at_home.eq(1) & at_station.eq(1)
+            if overlap.any():
+                overlap_periods = home_df.loc[overlap, "period"].tolist()
+                print(
+                    f"Warning: {source_home} and {source_station} are both 1 for "
+                    f"household {column} at period(s) {overlap_periods}; "
+                    "treating as at_home (0)."
                 )
             status_df[column] = np.where(
                 at_home.eq(1),

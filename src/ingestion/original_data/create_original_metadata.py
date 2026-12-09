@@ -184,7 +184,7 @@ def build_ev_metadata(conn, ev_num, detailed):
         )
 
         if detailed:
-            row["work_periods"] = int((status == 2).sum())
+            row["work_periods"] = int((status == 3).sum())
 
         row.update(
             {

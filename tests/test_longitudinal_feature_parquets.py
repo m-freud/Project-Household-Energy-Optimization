@@ -160,8 +160,8 @@ def test_ev_longitudinal_features_preserve_station_and_calendar_features(
     assert set(frame["date"]) == set(dates[:2])
     assert frame["profile_id"].nunique() == 2
     assert frame["work_day"].nunique() == 2
-    assert frame["at_charging_station"].eq(0).all()
-    assert "station_y1" in frame
+    assert "at_charging_station" not in frame
+    assert "station_y1" not in frame
     assert "y1" in frame
     assert frame[[f"month_{month}" for month in range(1, 13)]].sum(axis=1).eq(1).all()
     assert frame[[f"weekday_{day}" for day in range(7)]].sum(axis=1).eq(1).all()
@@ -176,17 +176,5 @@ def test_ev_longitudinal_features_preserve_station_and_calendar_features(
     pd.testing.assert_frame_equal(
         frame[status_columns],
         status_rebuilt[status_columns],
-        check_dtype=False,
-    )
-    station_columns = pv_ev_hypam_sweep._get_feature_columns(frame, "ev_station")
-    station_rebuilt = pv_ev_hypam_sweep._build_runtime_feature_frame(
-        "ev_station",
-        frame,
-        station_columns,
-        "train",
-    )
-    pd.testing.assert_frame_equal(
-        frame[station_columns],
-        station_rebuilt[station_columns],
         check_dtype=False,
     )

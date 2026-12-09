@@ -59,10 +59,6 @@ def _classify_destination(
     tour_work = tour_h_w or tour_w_w
     if tour_home and tour_work:
         raise ValueError(f"Tour destination flags disagree for {context}")
-    if tour_home:
-        return "home"
-    if tour_work:
-        return "work"
     return "other"
 
 

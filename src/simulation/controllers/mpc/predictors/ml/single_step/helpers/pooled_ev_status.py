@@ -6,8 +6,6 @@ from src.simulation.controllers.mpc.predictors.ml.model_interface import (
 )
 from src.simulation.controllers.mpc.predictors.ml.shared_helpers._ev_status import (
     _build_ev_channel_neutral_features,
-    _build_ev_station_features,
-    _to_legacy_ev_classifier_status,
 )
 from src.simulation.household import Household
 
@@ -25,55 +23,37 @@ STATUS_FEATURES = [
     *(f"month_{month}" for month in range(1, 13)),
     "work_day",
 ]
-STATION_FEATURES = [
-    *STATUS_FEATURES,
-    "at_charging_station",
-    *(f"station_lag_{lag}" for lag in (1, 2, 4, 8)),
-    *(f"station_lag_{lag}_is_pad" for lag in (1, 2, 4, 8)),
-]
-
-
 def _predict_single_ev(
     status_model: TClassifier,
-    station_model: TClassifier | None,
     household: Household,
     ev_key: str,
     horizon: int,
 ) -> tuple[list[int], list[int], list[int]]:
     ev = getattr(household, ev_key)
     if ev is None:
-        return [0] * horizon, [0] * horizon, [0] * horizon
+        empty = [0] * horizon
+        return empty, empty.copy(), empty.copy()
 
     profile_date = getattr(household, f"{ev_key}_profile_date")
     work_day = getattr(household, f"{ev_key}_work_day")
     status_features = get_model_feature_names(status_model, STATUS_FEATURES)
-    station_features = (
-        get_model_feature_names(station_model, STATION_FEATURES)
-        if station_model is not None
-        else []
-    )
 
-    current_status = _to_legacy_ev_classifier_status(int(ev.status))
-    current_station = int(ev.at_charging_station)
-    if current_status not in (0, 1, 2):
+    current_status = int(ev.status)
+    if current_status not in (0, 1, 2, 3):
         raise ValueError(f"{ev_key} has invalid current status {current_status}")
     if bool(ev.at_home) != (current_status == 0):
         raise ValueError(f"{ev_key} home flag does not match status {current_status}")
-    if current_station and current_status != 2:
-        raise ValueError(f"{ev_key} is at a charging station while not parked")
+    current_station = int(ev.at_charging_station)
+    if bool(current_station) != (current_status == 3):
+        raise ValueError(
+            f"{ev_key} charging-station flag does not match status {current_status}"
+        )
 
     current_timestep = int(household.current_timestep)
     status_history = [
-        _to_legacy_ev_classifier_status(int(value))
-        for _, value in sorted(
-            household.history.get(f"{ev_key}_status", {}).items()
-        )
-        if _ < current_timestep
-    ]
-    station_history = [
         int(value)
         for _, value in sorted(
-            household.history.get(f"{ev_key}_at_charging_station", {}).items()
+            household.history.get(f"{ev_key}_status", {}).items()
         )
         if _ < current_timestep
     ]
@@ -88,8 +68,6 @@ def _predict_single_ev(
             "status_history": status_history,
             "profile_date": profile_date,
             "work_day": work_day,
-            "at_charging_station": current_station,
-            "station_history": station_history,
         }
         status_row = _build_ev_channel_neutral_features(
             feature_data,
@@ -103,32 +81,12 @@ def _predict_single_ev(
         next_status = int(
             status_model.predict(pd.DataFrame([status_row], columns=status_features))[0]
         )
-        if next_status not in (0, 1, 2):
+        if next_status not in (0, 1, 2, 3):
             raise ValueError(f"Pooled EV model predicted invalid status {next_status}")
 
-        next_station = 0
-        if work_day and next_status == 2 and station_model is not None:
-            station_row = _build_ev_station_features(
-                feature_data,
-                required_features=station_features,
-            )
-            missing_station = set(station_features) - station_row.keys()
-            if missing_station:
-                raise ValueError(
-                    f"Missing charging-station features: {sorted(missing_station)}"
-                )
-            next_station = int(
-                station_model.predict(
-                    pd.DataFrame([station_row], columns=station_features)
-                )[0]
-            )
-            if next_station not in (0, 1):
-                raise ValueError(
-                    f"Charging-station model predicted invalid class {next_station}"
-                )
+        next_station = int(next_status == 3)
 
         status_history.append(current_status)
-        station_history.append(current_station)
         current_status = next_status
         current_station = next_station
         current_timestep += 1
@@ -141,7 +99,6 @@ def _predict_single_ev(
 
 def predict_pooled_ev_status(
     status_model: TClassifier,
-    station_model: TClassifier | None,
     household: Household,
     horizon: int,
     ev_key: str | None = None,
@@ -154,7 +111,6 @@ def predict_pooled_ev_status(
     for key in ev_keys:
         status, at_home, at_station = _predict_single_ev(
             status_model,
-            station_model,
             household,
             key,
             horizon,

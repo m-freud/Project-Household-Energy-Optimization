@@ -160,11 +160,20 @@ def predict_ev_status(
 ) -> dict[str, list[int]]:
     '''Predicts ev1 and ev2 status (at_home, at_charging_station) for the given household, horizon'''
 
+    def status_profile(key: str, home: list[int], station: list[int]) -> list[int]:
+        if getattr(household, key) is None:
+            return [0] * horizon
+        return [
+            0 if at_home else 3 if at_station else 1
+            for at_home, at_station in zip(home, station)
+        ]
+
     if ev_key in ["ev1", "ev2"]:
         ev_home, ev_station = predict_single_ev_status(household, ev_key, horizon)
         return {
+            f"{ev_key}_status": status_profile(ev_key, ev_home, ev_station),
             f"{ev_key}_at_home": ev_home,
-                f"{ev_key}_at_charging_station": ev_station
+            f"{ev_key}_at_charging_station": ev_station,
         }
     elif ev_key is not None:
         raise ValueError("wrong ev_key, expected ev1 or ev2")
@@ -173,8 +182,10 @@ def predict_ev_status(
     ev2_at_home, ev2_at_charging_station = predict_single_ev_status(household, "ev2", horizon)
 
     return {
+        "ev1_status": status_profile("ev1", ev1_at_home, ev1_at_charging_station),
         "ev1_at_home": ev1_at_home,
         "ev1_at_charging_station": ev1_at_charging_station,
+        "ev2_status": status_profile("ev2", ev2_at_home, ev2_at_charging_station),
         "ev2_at_home": ev2_at_home,
         "ev2_at_charging_station": ev2_at_charging_station,
     }

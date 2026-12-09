@@ -33,14 +33,12 @@ class SingleStepMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
         base_load_model: TRegressor | None = None,
         pv_gen_model: TRegressor | None = None,
         ev_status_model: TClassifier | None = None,
-        ev_station_model: TClassifier | None = None,
         ev1_status_model: TClassifier | None = None,
         ev2_status_model: TClassifier | None = None,
     ):
         self.base_load_model = base_load_model
         self.pv_gen_model = pv_gen_model
         self.ev_status_model = ev_status_model
-        self.ev_station_model = ev_station_model
         self.ev1_status_model = ev1_status_model
         self.ev2_status_model = ev2_status_model
 
@@ -48,15 +46,16 @@ class SingleStepMLPredictor(BasePredictor, Generic[TRegressor, TClassifier]):
         if self.ev_status_model is not None:
             return predict_pooled_ev_status(
                 status_model=self.ev_status_model,
-                station_model=self.ev_station_model,
                 household=household,
                 horizon=horizon,
                 ev_key=ev_key,
             )
         if self.ev1_status_model is None and self.ev2_status_model is None:
             return {
+                "ev1_status": [0] * horizon,
                 "ev1_at_home": [0] * horizon,
                 "ev1_at_charging_station": [0] * horizon,
+                "ev2_status": [0] * horizon,
                 "ev2_at_home": [0] * horizon,
                 "ev2_at_charging_station": [0] * horizon,
             }

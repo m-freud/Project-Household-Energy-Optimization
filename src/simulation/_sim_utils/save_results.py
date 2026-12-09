@@ -480,7 +480,7 @@ def _ev_status_history(histories: Any, ev_key: str) -> dict[int, int] | None:
     return {
         period: (
             0 if at_home.get(period) == 1
-            else 2 if at_station.get(period) == 1
+            else 3 if at_station.get(period) == 1
             else 1
         )
         for period in periods

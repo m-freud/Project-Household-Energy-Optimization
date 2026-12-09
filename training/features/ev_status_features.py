@@ -39,7 +39,7 @@ def _standardize_status_profiles(raw_profiles: dict) -> pd.DataFrame:
     '''
     returns wide df with columns: household_id, ev_key, s1..s96
     where s1..s96 are the status values for each timestep
-    encoded as 0=at_home, 1=commuting, 2=at_station
+    encoded as 0=at_home, 1=driving, 2=at_charging_station
     '''
     raw_data = raw_profiles
 
@@ -51,8 +51,6 @@ def _standardize_status_profiles(raw_profiles: dict) -> pd.DataFrame:
         ev2_at_home = raw_data[household_id]["ev2_at_home"]
         ev2_at_station = raw_data[household_id]["ev2_at_station"]
 
-        # 0 = at home, 1 = commuting, 2 = at charging station
-        # ev status = 1 - at_home + at_station
         ev1_status = [1 - at_home + at_station for at_home, at_station in zip(ev1_at_home, ev1_at_station)]
         ev2_status = [1 - at_home + at_station for at_home, at_station in zip(ev2_at_home, ev2_at_station)]
 
@@ -127,32 +125,35 @@ def _add_steps_in_current_state(
 def _add_phase_feature(
     feature_df: pd.DataFrame,
     group_cols: tuple[str, ...] = ("household_id", "ev_key"),
+    station_state: int = 3,
 ) -> pd.DataFrame:
 
-    # Per profile, mark if we already reached station (status==2) at or before this timestep.
+    # Per profile, mark if we already reached the station state at this timestep.
     seen_station = (
-        feature_df["status"].eq(2)
+        feature_df["status"].eq(station_state)
         .groupby([feature_df[col] for col in group_cols])
         .cummax()
     )
 
     phase = np.select(
         [
-            feature_df["status"].eq(2),
+            feature_df["status"].eq(station_state),
             feature_df["status"].eq(1) & (~seen_station),
             feature_df["status"].eq(1) & seen_station,
             feature_df["status"].eq(0) & (~seen_station),
+            feature_df["status"].eq(2) & (~seen_station) & (station_state == 3),
         ],
-        ["station", "drive1", "drive2", "home1"],
-        default="home2",
+        ["station", "drive1", "drive2", "home1", "idle1"],
+        default="after_station",
     )
 
     phase_to_id = {
         "home1": 0,
         "drive1": 1,
+        "idle1": 2,
         "station": 2,
         "drive2": 3,
-        "home2": 4,
+        "after_station": 4,
     }
 
     feature_df["phase"] = phase
@@ -297,10 +298,15 @@ def get_ev_status_features(
 def _add_ev_status_sequence_features(
     feature_df: pd.DataFrame,
     group_cols: tuple[str, ...],
+    station_state: int = 3,
 ) -> pd.DataFrame:
     feature_df = _add_trig_time_features(feature_df)
     feature_df = _add_steps_in_current_state(feature_df, group_cols=group_cols)
-    feature_df = _add_phase_feature(feature_df, group_cols=group_cols)
+    feature_df = _add_phase_feature(
+        feature_df,
+        group_cols=group_cols,
+        station_state=station_state,
+    )
     return _add_lag_features(
         feature_df,
         source_column="status",
@@ -329,22 +335,6 @@ def _add_ev_status_features_channel_neutral(
     )
 
 
-def _add_ev_station_sequence_features(
-    feature_df: pd.DataFrame,
-    group_cols: tuple[str, ...] = ("profile_id",),
-) -> pd.DataFrame:
-    return _add_lag_features(
-        feature_df,
-        source_column="at_charging_station",
-        group_cols=group_cols,
-        lags=(1, 2, 4, 8),
-        pad_value=-1,
-        add_pad_flags=True,
-        output_prefix="station_lag",
-        dtype=int,
-    )
-
-
 def _add_ev_status_features(
     feature_df: pd.DataFrame,
     group_cols: tuple[str, ...] = ("household_id",),
@@ -352,7 +342,11 @@ def _add_ev_status_features(
 ) -> pd.DataFrame:
     status_group_cols = tuple(dict.fromkeys((*group_cols, "ev_key")))
 
-    feature_df = _add_ev_status_sequence_features(feature_df, status_group_cols)
+    feature_df = _add_ev_status_sequence_features(
+        feature_df,
+        status_group_cols,
+        station_state=2,
+    )
     feature_df = _add_allowed_commute_window_boundaries(feature_df)
     feature_df = _add_max_commute_steps(feature_df)
     feature_df = _add_steps_to_boundary_feature(feature_df)

@@ -20,9 +20,17 @@ def _create_training_database(path):
                 [
                     (
                         period,
-                        0 if period <= 20 else (1 if period <= 40 else 2),
+                        (
+                            0
+                            if period <= 20
+                            else 1
+                            if period <= 40
+                            else 3
+                            if period <= 60
+                            else 2
+                        ),
                         int(30 <= period <= 40),
-                        1 if period <= 50 else 2,
+                        1 if period <= 50 else 3,
                     )
                     for period in range(1, 97)
                 ],
@@ -76,6 +84,7 @@ def test_ev_lateral_generation_writes_vehicle_day_splits(
     create_train_features.create_train_features()
 
     profiles_by_split = {}
+    labels = set()
     for split in ("train", "test", "validation"):
         parquet_path = output_dir / split / "ev_status_features_1-1.parquet"
         assert parquet_path.is_file()
@@ -84,10 +93,11 @@ def test_ev_lateral_generation_writes_vehicle_day_splits(
         assert frame["profile_id"].nunique() == 1
         assert frame["veh_id"].nunique() == 1
         assert "ev_key" not in frame
-        assert "at_charging_station" in frame
-        assert "station_y1" in frame
+        assert "at_charging_station" not in frame
+        assert "station_y1" not in frame
+        assert frame["y1"].isin([-1, 0, 1, 2, 3]).all()
+        labels.update(frame.loc[frame["y1"] != -1, "y1"].astype(int))
         assert frame["work_day"].nunique() == 1
-        assert frame["at_charging_station"].isin([0, 1]).all()
         assert frame[[f"month_{month}" for month in range(1, 13)]].sum(axis=1).eq(1).all()
         assert frame[[f"weekday_{day}" for day in range(7)]].sum(axis=1).eq(1).all()
         status_columns = pv_ev_hypam_sweep._get_feature_columns(frame, "ev")
@@ -102,23 +112,9 @@ def test_ev_lateral_generation_writes_vehicle_day_splits(
             status_rebuilt[status_columns],
             check_dtype=False,
         )
-        station_columns = pv_ev_hypam_sweep._get_feature_columns(
-            frame,
-            "ev_station",
-        )
-        station_rebuilt = pv_ev_hypam_sweep._build_runtime_feature_frame(
-            "ev_station",
-            frame,
-            station_columns,
-            split,
-        )
-        pd.testing.assert_frame_equal(
-            frame[station_columns],
-            station_rebuilt[station_columns],
-            check_dtype=False,
-        )
         profiles_by_split[split] = set(frame["veh_id"])
 
+    assert labels == {0, 1, 2, 3}
     assert profiles_by_split["train"].isdisjoint(profiles_by_split["test"])
     assert profiles_by_split["train"].isdisjoint(profiles_by_split["validation"])
     assert profiles_by_split["test"].isdisjoint(profiles_by_split["validation"])
@@ -137,4 +133,22 @@ def test_ev_lateral_generation_rejects_non_equivalent_status_tables(
     monkeypatch.setattr(create_train_features, "OUTPUT_DIR", tmp_path / "features")
 
     with pytest.raises(ValueError, match="status profiles differ"):
+        create_train_features.create_train_features()
+
+
+def test_ev_lateral_generation_rejects_station_flag_not_matching_state_three(
+    tmp_path,
+    monkeypatch,
+):
+    database_path = tmp_path / "training.db"
+    _create_training_database(database_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            'UPDATE ev_at_charging_station SET "2" = 1 WHERE period = 45'
+        )
+
+    monkeypatch.setattr(create_train_features, "DATABASE_PATH", database_path)
+    monkeypatch.setattr(create_train_features, "OUTPUT_DIR", tmp_path / "features")
+
+    with pytest.raises(ValueError, match="must match EV status state 3"):
         create_train_features.create_train_features()

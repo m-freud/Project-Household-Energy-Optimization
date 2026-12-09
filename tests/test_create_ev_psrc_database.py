@@ -33,6 +33,14 @@ def test_primary_destination_flags_override_tour_flags():
 
 
 @pytest.mark.parametrize(
+    "tour_flag",
+    ["tour_h_h", "tour_w_h", "tour_h_w", "tour_w_w"],
+)
+def test_intermediate_tour_stops_classify_as_other(tour_flag):
+    assert _classify(**{tour_flag: True}) == "other"
+
+
+@pytest.mark.parametrize(
     "flags",
     [
         {"to_home": True, "to_work": True},

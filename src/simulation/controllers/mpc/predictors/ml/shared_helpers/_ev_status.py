@@ -7,10 +7,16 @@ from src.simulation.controllers.mpc.predictors.ml.shared_helpers._misc import (
 )
 
 
-def _to_legacy_ev_classifier_status(status: int) -> int:
-    if status not in (0, 1, 2, 3):
-        raise ValueError(f"Unexpected EV state: {status}")
-    return 2 if status == 3 else status
+def _phase_id(status: int, seen_station: bool, station_state: int = 3) -> int:
+    if status == station_state:
+        return 2
+    if status == 1:
+        return 3 if seen_station else 1
+    if status == 0:
+        return 4 if seen_station else 0
+    if status == 2 and station_state == 3:
+        return 4 if seen_station else 2
+    raise ValueError(f"Unexpected EV state: {status}")
 
 
 def _build_ev_channel_neutral_features(
@@ -24,6 +30,8 @@ def _build_ev_channel_neutral_features(
 
     timestep = int(ev_status_data["timestep"])
     status = int(ev_status_data["status"])
+    if status not in (0, 1, 2, 3):
+        raise ValueError(f"Unexpected EV state: {status}")
     status_sequence = [
         int(value) for value in ev_status_data.get("status_history", [])
     ] + [status]
@@ -47,14 +55,7 @@ def _build_ev_channel_neutral_features(
             steps += 1
         features["steps_in_current_state"] = steps
     if needs("phase_id"):
-        seen_parked = 2 in status_sequence
-        if status == 2:
-            phase_id = 2
-        elif status == 1:
-            phase_id = 3 if seen_parked else 1
-        else:
-            phase_id = 4 if seen_parked else 0
-        features["phase_id"] = phase_id
+        features["phase_id"] = _phase_id(status, 3 in status_sequence)
 
     for lag in (1, 2, 4, 8):
         lag_name = f"status_lag_{lag}"
@@ -87,43 +88,15 @@ def _build_ev_channel_neutral_features(
     return features
 
 
-def _build_ev_station_features(
-    ev_status_data: dict,
-    required_features: Collection[str] | None = None,
-) -> dict[str, int | float]:
-    requested = set(required_features) if required_features is not None else None
-    features = _build_ev_channel_neutral_features(
-        ev_status_data,
-        required_features=required_features,
-    )
-
-    def needs(name: str) -> bool:
-        return requested is None or name in requested
-
-    station_sequence = [
-        int(value) for value in ev_status_data.get("station_history", [])
-    ] + [int(ev_status_data["at_charging_station"])]
-    if needs("at_charging_station"):
-        features["at_charging_station"] = station_sequence[-1]
-    for lag in (1, 2, 4, 8):
-        lag_name = f"station_lag_{lag}"
-        pad_name = f"{lag_name}_is_pad"
-        if not (needs(lag_name) or needs(pad_name)):
-            continue
-        index = len(station_sequence) - 1 - lag
-        if needs(lag_name):
-            features[lag_name] = station_sequence[index] if index >= 0 else -1
-        if needs(pad_name):
-            features[pad_name] = int(index < 0)
-    return features
-
-
-def _get_phase_id_seq(status_seq: list[int]) -> list[int]:
+def _get_phase_id_seq(
+    status_seq: list[int],
+    station_state: int = 3,
+) -> list[int]:
     """
-    turn 012 state sequence into 01234 phase sequence
+    turn 0123 state sequence into 01234 phase sequence
     0: at home, before first commute
     1: first commute, before first station visit
-    2: first station visit
+    2: idle before first station visit or first station visit
     3: second commute, before second station visit
     4: second station visit
     """
@@ -132,17 +105,9 @@ def _get_phase_id_seq(status_seq: list[int]) -> list[int]:
 
     for state in status_seq:
         state_i = int(state)
-        if state_i == 2:
-            phase_ids.append(2)
+        phase_ids.append(_phase_id(state_i, seen_station, station_state))
+        if state_i == station_state:
             seen_station = True
-        elif state_i == 1 and not seen_station:
-            phase_ids.append(1)
-        elif state_i == 1 and seen_station:
-            phase_ids.append(3)
-        elif state_i == 0 and not seen_station:
-            phase_ids.append(0)
-        else:
-            phase_ids.append(4)
 
     return phase_ids
 
@@ -183,6 +148,8 @@ def _build_ev_status_features(
 
     timestep = ev_status_data["timestep"]
     status = ev_status_data["status"]
+    if int(status) not in (0, 1, 2):
+        raise ValueError(f"Unexpected EV state: {status}")
     status_history = list(ev_status_data.get("status_history", []))
     status_seq = status_history + [status]
 
@@ -216,7 +183,7 @@ def _build_ev_status_features(
     }
     needs_boundaries = requested is None or bool(requested & boundary_features)
     if needs_boundaries:
-        phase_ids = _get_phase_id_seq(status_seq)
+        phase_ids = _get_phase_id_seq(status_seq, station_state=2)
         start1, end1, start2, end2 = _get_observed_commute_boundaries(phase_ids)
 
     features: dict[str, int | float] = {}
@@ -240,14 +207,11 @@ def _build_ev_status_features(
         features["steps_in_current_state"] = steps
 
     if needs("phase_id"):
-        seen_station = 2 in status_seq
-        if status == 2:
-            phase_id = 2
-        elif status == 1:
-            phase_id = 3 if seen_station else 1
-        else:
-            phase_id = 4 if seen_station else 0
-        features["phase_id"] = phase_id
+        features["phase_id"] = _phase_id(
+            int(status),
+            2 in [int(value) for value in status_seq],
+            station_state=2,
+        )
 
     for lag in (1, 2, 4, 8):
         lag_name = f"status_lag_{lag}"
@@ -327,7 +291,10 @@ def _try_bypass( #TODO fix according to ev1/ev2 setup
     if target_time > 96:
         return 0
 
-    phase_id = _get_phase_id_seq([*status_history, current_status])[-1]
+    phase_id = _get_phase_id_seq(
+        [*status_history, current_status],
+        station_state=2,
+    )[-1]
     steps_in_current_state = 1
     for previous_status in reversed(status_history):
         if previous_status != current_status:

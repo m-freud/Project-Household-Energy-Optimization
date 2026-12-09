@@ -21,7 +21,6 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from training.features.ev_status_features import (  # noqa: E402
     _add_ev_status_features_channel_neutral,
-    _add_ev_station_sequence_features,
 )
 from training.features.feature_parquets._calendar_features import (  # noqa: E402
     _add_calendar_features,
@@ -105,7 +104,7 @@ def _read_profiles(
     if profiles[profile_ids].isna().any().any():
         raise ValueError(f"Selected EV profiles contain missing {value_name} values")
     values = set(pd.unique(profiles[profile_ids].to_numpy().ravel()))
-    allowed_values = {0, 1, 2} if value_name == "status" else {0, 1}
+    allowed_values = {0, 1, 2, 3} if value_name == "status" else {0, 1}
     if not values.issubset(allowed_values):
         raise ValueError(f"Unexpected {value_name} values: {sorted(values)}")
     return profiles
@@ -237,7 +236,6 @@ def _split_profiles_by_vehicle(
 
 def _make_profile_features(
     profiles: pd.DataFrame,
-    station_profiles: pd.DataFrame,
     profile_column: str,
     metadata: dict[str, str | int],
 ) -> pd.DataFrame:
@@ -254,7 +252,6 @@ def _make_profile_features(
             "timestep": profiles["period"].astype(int),
             "status": profiles[profile_column].astype(int),
             "work_day": work_day,
-            "at_charging_station": station_profiles[profile_column].astype(int),
         }
     )
     feature_df = _add_ev_status_features_channel_neutral(
@@ -263,22 +260,11 @@ def _make_profile_features(
         target_fill_value=-1,
     )
     feature_df = _add_calendar_features(feature_df, profile_date)
-    feature_df = _add_ev_station_sequence_features(
-        feature_df,
-        group_cols=("profile_id",),
-    )
     grouped_status = feature_df.groupby("profile_id")["status"]
     target_features = {
         f"y{offset}": grouped_status.shift(-offset).fillna(-1).astype(int)
         for offset in TARGET_OFFSETS
     }
-    grouped_station = feature_df.groupby("profile_id")["at_charging_station"]
-    target_features.update(
-        {
-            f"station_y{offset}": grouped_station.shift(-offset).fillna(-1).astype(int)
-            for offset in TARGET_OFFSETS
-        }
-    )
     feature_df = pd.concat(
         [feature_df, pd.DataFrame(target_features, index=feature_df.index)],
         axis=1,
@@ -324,6 +310,12 @@ def create_train_features() -> None:
             "status",
         )
         station_profiles = _read_station_profiles(connection, profile_ids)
+        station_flags = station_profiles[profile_ids].to_numpy(dtype=int)
+        status_values = profiles[profile_ids].to_numpy(dtype=int)
+        if not (station_flags == (status_values == 3)).all():
+            raise ValueError(
+                "Charging-station profiles must match EV status state 3"
+            )
 
     selected_profiles = random.Random(RANDOM_SEED).sample(
         profile_ids,
@@ -346,7 +338,6 @@ def create_train_features() -> None:
         profile_features = [
             _make_profile_features(
                 profiles,
-                station_profiles,
                 profile_id,
                 metadata[profile_id],
             )

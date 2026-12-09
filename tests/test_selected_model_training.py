@@ -52,3 +52,13 @@ def test_pv_direct_horizon_selects_best_100_tree_parameters(tmp_path, monkeypatc
         "max_depth": 4,
         "learning_rate": 0.05,
     }
+
+
+def test_ev_model_is_four_class():
+    model = train_selected_models._make_model(
+        "ev",
+        {"n_estimators": 100, "max_depth": 5, "learning_rate": 0.1},
+    )
+
+    assert model.get_params()["objective"] == "multi:softprob"
+    assert model.get_params()["num_class"] == 4

@@ -12,7 +12,6 @@ from src.simulation.controllers.mpc.predictors.history_avg.history_avg_predictor
 from src.simulation.controllers.mpc.predictors.ml.anchored.anchored_ml_predictor import AnchoredMLPredictor
 from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_predictor import (
     LongitudinalMLPredictor,
-    validate_longitudinal_station_model_coverage,
 )
 from src.simulation.controllers.mpc.predictors.ml.single_step.single_step_ml_predictor import SingleStepMLPredictor as RecursiveMLPredictor
 from src.simulation.controllers.mpc.predictors.oracle.oracle_predictor import OraclePredictor
@@ -145,10 +144,6 @@ def build_single_step_predictor(
             model_root / "ev" / "lateral" / "y1" / "status.json",
             XGBClassifier,
         ),
-        ev_station_model=_load_xgb_model(
-            model_root / "ev" / "lateral" / "y1" / "charging_station.json",
-            XGBClassifier,
-        ),
     )
 
 
@@ -171,10 +166,6 @@ def build_multi_model_predictor(
             model_root / "status.json",
             XGBClassifier,
         ),
-        ev_station_model=_load_xgb_model(
-            model_root / "charging_station.json",
-            XGBClassifier,
-        ),
         base_load_interpolation=interpolation,
         pv_gen_interpolation=interpolation,
     )
@@ -185,10 +176,6 @@ def build_longitudinal_predictor(
     prediction_mode: Literal["single_step", "multi_model"],
 ) -> LongitudinalMLPredictor:
     model_root = RuntimeConfig.ROOT_DIR / "models"
-    validate_longitudinal_station_model_coverage(
-        model_root,
-        RuntimeConfig.SOURCE_SQLITE_PATH,
-    )
 
     if prediction_mode == "single_step":
         pv_gen_model_bank = {
@@ -270,12 +257,7 @@ def build_controller_factories(
     ):
         return factories
 
-    model_directories_by_target = {
-        "base_load": RuntimeConfig.ROOT_DIR / "models" / "load",
-        "pv_gen": RuntimeConfig.ROOT_DIR / "models" / "pv",
-        "ev1_status": RuntimeConfig.ROOT_DIR / "models" / "ev1",
-        "ev2_status": RuntimeConfig.ROOT_DIR / "models" / "ev2",
-    }
+    _ = model_directories_by_target
     predictor_builders = {
         "mpc_single_step": build_single_step_predictor,
         "mpc_multi_model": partial(
@@ -304,7 +286,7 @@ def build_controller_factories(
             factories[name] = make_mpc_controller(
                 name,
                 horizon=96,
-                predictor=build_predictor(model_directories_by_target),
+                predictor=build_predictor(),
             )
 
     return factories

@@ -46,19 +46,28 @@ def test_original_ev_states_encode_home_away_and_station(monkeypatch):
     connection.close()
 
 
-@pytest.mark.parametrize(
-    ("at_home", "at_station"),
-    [
-        ([1, 0], [1, 0]),
-        ([0, 2], [0, 0]),
-    ],
-)
-def test_original_ev_states_reject_invalid_availability(
-    at_home,
-    at_station,
-    monkeypatch,
-):
-    connection = _connection_with_availability(at_home, at_station)
+def test_original_ev_states_prefer_home_on_overlap(monkeypatch):
+    connection = _connection_with_availability(
+        at_home=[1, 0],
+        at_station=[1, 0],
+    )
+    monkeypatch.setattr(table_loading_original, "init_source_conn", connection)
+
+    table_loading_original.add_combined_ev_states()
+
+    for ev_num in ("1", "2"):
+        states = [
+            row[0]
+            for row in connection.execute(
+                f'SELECT "1" FROM ev{ev_num}_status ORDER BY period'
+            )
+        ]
+        assert states == [0, 1]
+    connection.close()
+
+
+def test_original_ev_states_reject_non_binary_availability(monkeypatch):
+    connection = _connection_with_availability([0, 2], [0, 0])
     monkeypatch.setattr(table_loading_original, "init_source_conn", connection)
 
     with pytest.raises(ValueError):

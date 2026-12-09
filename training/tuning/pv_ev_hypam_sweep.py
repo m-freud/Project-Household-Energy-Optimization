@@ -13,7 +13,6 @@ from xgboost import XGBClassifier, XGBRegressor
 from src.runtime_config import RuntimeConfig
 from src.simulation.controllers.mpc.predictors.ml.shared_helpers._ev_status import (
     _build_ev_channel_neutral_features,
-    _build_ev_station_features,
     _build_ev_status_features,
     _try_bypass as _ev_try_bypass,
 )
@@ -37,7 +36,6 @@ OUTPUT_ROOT = Path(__file__).resolve().parent
 PV_FILENAME_PATTERN = "de_pv_features_*.parquet"
 EV_FILENAME_PATTERNS = {
     "ev": "ev_status_features_*.parquet",
-    "ev_station": "ev_status_features_*.parquet",
     "ev1": "ev1_status_features_*.parquet",
     "ev2": "ev2_status_features_*.parquet",
 }
@@ -51,8 +49,9 @@ IDENTIFIER_COLUMNS = {
     "next_value",
     "time_at_station",
 }
-TARGET_PATTERN = re.compile(r"(?:y|station_y)\d+")
-EV_CLASSES = (0, 1, 2)
+TARGET_PATTERN = re.compile(r"y\d+")
+EV_CLASSES = (0, 1, 2, 3)
+LEGACY_EV_CLASSES = (0, 1, 2)
 BASE_MODEL_PARAMS: dict[str, Any] = {
     "random_state": 42,
     "n_jobs": -1,
@@ -60,8 +59,8 @@ BASE_MODEL_PARAMS: dict[str, Any] = {
 
 
 def _validate_target(target: str, horizon: int | None = None) -> None:
-    if target not in {"pv", "ev", "ev_station", "ev1", "ev2"}:
-        raise ValueError(f"Unsupported target '{target}'; expected pv, ev, or ev_station")
+    if target not in {"pv", "ev", "ev1", "ev2"}:
+        raise ValueError(f"Unsupported target '{target}'; expected pv, ev, ev1, or ev2")
     if horizon is not None and (target != "pv" or horizon not in DIRECT_HORIZONS):
         raise ValueError(
             "Direct horizons are supported only for PV and must be one of "
@@ -81,10 +80,6 @@ def _target_column(target: str, horizon: int | None = None) -> str:
         if horizon is not None:
             raise ValueError("EV sweeps support single-step prediction only")
         return "y1"
-    if target == "ev_station":
-        if horizon is not None:
-            raise ValueError("Charging-station sweeps support single-step prediction only")
-        return "station_y1"
     if horizon is not None:
         raise ValueError("EV sweeps support single-step prediction only")
     return "next_state"
@@ -95,8 +90,8 @@ def _read_split(target: str, split: str) -> pd.DataFrame:
     if split not in {"train", "validation", "test"}:
         raise ValueError(f"Unsupported data split '{split}'")
     pattern = PV_FILENAME_PATTERN if target == "pv" else EV_FILENAME_PATTERNS[target]
-    split_dir = FEATURE_ROOT / ("ev" if target == "ev_station" else target)
-    if target in {"pv", "ev", "ev_station"}:
+    split_dir = FEATURE_ROOT / target
+    if target in {"pv", "ev"}:
         split_dir /= "lateral"
     split_dir /= split
     parquet_paths = sorted(split_dir.glob(pattern))
@@ -127,13 +122,6 @@ def _get_feature_columns(frame: pd.DataFrame, target: str) -> list[str]:
         for column in frame.select_dtypes(include="number").columns
         if column not in excluded_columns
     ]
-    if target == "ev":
-        numeric_columns = [
-            column
-            for column in numeric_columns
-            if column != "at_charging_station"
-            and not column.startswith("station_lag_")
-        ]
     if not numeric_columns:
         raise ValueError(f"No numeric model features found for {target}")
     return numeric_columns
@@ -157,10 +145,6 @@ def _get_valid_data(
         raise ValueError(f"{split} data is missing columns: {missing_columns}")
 
     valid_rows = frame[target_column].ne(-1)
-    if target == "ev_station":
-        if "work_day" not in frame.columns:
-            raise ValueError(f"{split} data is missing 'work_day' for station targets")
-        valid_rows &= frame["work_day"].eq(1)
     if forecast_starts_only:
         horizon_match = re.fullmatch(r"y(\d+)", target_column)
         starts = (
@@ -186,7 +170,7 @@ def _get_valid_data(
         )
     if target != "pv":
         labels = set(valid_frame[target_column].unique().tolist())
-        allowed_labels = {0, 1} if target == "ev_station" else set(EV_CLASSES)
+        allowed_labels = set(EV_CLASSES if target == "ev" else LEGACY_EV_CLASSES)
         if not labels.issubset(allowed_labels):
             raise ValueError(f"Unexpected EV labels in {split}: {sorted(labels)}")
     return valid_frame[feature_columns], valid_frame[target_column]
@@ -199,17 +183,11 @@ def _make_model(target: str, params: dict[str, Any]) -> XGBRegressor | XGBClassi
             objective="reg:squarederror",
             **params,
         )
-    if target == "ev_station":
-        return XGBClassifier(
-            **BASE_MODEL_PARAMS,
-            objective="binary:logistic",
-            eval_metric="logloss",
-            **params,
-        )
+    num_classes = len(EV_CLASSES if target == "ev" else LEGACY_EV_CLASSES)
     return XGBClassifier(
         **BASE_MODEL_PARAMS,
         objective="multi:softprob",
-        num_class=len(EV_CLASSES),
+        num_class=num_classes,
         eval_metric="mlogloss",
         **params,
     )
@@ -279,7 +257,7 @@ def _score_one_step(
         metrics = _classification_metrics(
             errors["actual"].astype(int).tolist(),
             errors["predicted"].astype(int).tolist(),
-            labels=(0, 1) if target == "ev_station" else EV_CLASSES,
+            labels=EV_CLASSES if target == "ev" else LEGACY_EV_CLASSES,
         )
     return metrics, errors.reset_index(drop=True)
 
@@ -308,20 +286,12 @@ def _runtime_features(
         "status_history": state["history"],
         "profile_date": state.get("date"),
         "work_day": state.get("work_day"),
-        "at_charging_station": int(state.get("station_current", 0)),
-        "station_history": state.get("station_history", []),
     }
     if target == "ev":
         return _build_ev_channel_neutral_features(
             ev_status_data,
             required_features=feature_columns,
         )
-    if target == "ev_station":
-        return _build_ev_station_features(
-            ev_status_data,
-            required_features=feature_columns,
-        )
-
     windows = RuntimeConfig.EV_COMMUTE_WINDOWS_ALLOWED[target]
     return _build_ev_status_features(
         {
@@ -340,7 +310,7 @@ def _runtime_features(
 def _runtime_bypass(target: str, state: dict[str, Any], timestep: int) -> int | float | None:
     if target == "pv":
         return _pv_try_bypass(timestep)
-    if target in {"ev", "ev_station"}:
+    if target == "ev":
         return None
     windows = RuntimeConfig.EV_COMMUTE_WINDOWS_ALLOWED[target]
     return _ev_try_bypass(
@@ -361,10 +331,8 @@ def _build_runtime_feature_frame(
     required_columns = {"profile_id", "timestep", value_column}
     if target == "pv":
         required_columns.add("date")
-    if target in {"ev", "ev_station"}:
+    if target == "ev":
         required_columns.update({"date", "work_day"})
-    if target == "ev_station":
-        required_columns.add("at_charging_station")
     missing_columns = sorted(required_columns - set(frame.columns))
     if missing_columns:
         raise ValueError(f"{split} data is missing columns: {missing_columns}")
@@ -391,13 +359,9 @@ def _build_runtime_feature_frame(
             }
             if target == "pv":
                 state["date"] = str(profile["date"].iloc[0])
-            if target in {"ev", "ev_station"}:
+            if target == "ev":
                 state["date"] = str(profile["date"].iloc[0])
                 state["work_day"] = int(profile["work_day"].iloc[0])
-            if target == "ev_station":
-                station_values = profile["at_charging_station"].to_numpy(dtype=int)
-                state["station_current"] = int(station_values[index])
-                state["station_history"] = station_values[:index].tolist()
             built_features = _runtime_features(
                 target,
                 state,

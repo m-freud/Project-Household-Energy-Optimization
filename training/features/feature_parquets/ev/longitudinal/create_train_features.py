@@ -18,7 +18,6 @@ MAX_DATES_PER_QUERY = 800
 sys.path.insert(0, str(ROOT_DIR))
 
 from training.features.ev_status_features import (  # noqa: E402
-    _add_ev_station_sequence_features,
     _add_ev_status_features_channel_neutral,
 )
 from training.features.feature_parquets._calendar_features import (  # noqa: E402
@@ -73,7 +72,7 @@ def _read_entity_profiles(
                     f"{PERIODS_PER_DAY}"
                 )
             status_values = status_day["status"].to_numpy(dtype=int)
-            if not set(status_values).issubset({0, 1, 2}):
+            if not set(status_values).issubset({0, 1, 2, 3}):
                 raise ValueError(
                     f"PSRC {entity_id} {profile_date}: invalid status values"
                 )
@@ -106,13 +105,10 @@ def _read_entity_profiles(
                 raise ValueError(
                     f"PSRC {entity_id} {profile_date}: invalid charging-station flags"
                 )
-            if any(
-                flag and status_value != 2
-                for flag, status_value in zip(station_values, status_values)
-            ):
+            if not (station_values == (status_values == 3)).all():
                 raise ValueError(
-                    f"PSRC {entity_id} {profile_date}: station flag set while "
-                    "vehicle is not parked"
+                    f"PSRC {entity_id} {profile_date}: station flags do not match "
+                    "status state 3"
                 )
             profiles[profile_date] = (
                 status_day.reset_index(drop=True),
@@ -130,7 +126,6 @@ def _read_entity_profiles(
 
 def _make_profile_features(
     status_profile: pd.DataFrame,
-    station_profile: pd.DataFrame,
     entity_id: str,
     profile_date: str,
     work_day: int,
@@ -145,9 +140,6 @@ def _make_profile_features(
             "timestep": status_profile["period"].astype(int),
             "status": status_profile["status"].astype(int),
             "work_day": work_day,
-            "at_charging_station": station_profile[
-                "at_charging_station"
-            ].astype(int),
         }
     )
     feature_df = _add_ev_status_features_channel_neutral(
@@ -156,22 +148,11 @@ def _make_profile_features(
         target_fill_value=-1,
     )
     feature_df = _add_calendar_features(feature_df, profile_date)
-    feature_df = _add_ev_station_sequence_features(
-        feature_df,
-        group_cols=("profile_id",),
-    )
     grouped_status = feature_df.groupby("profile_id")["status"]
     target_features = {
         f"y{offset}": grouped_status.shift(-offset).fillna(-1).astype(int)
         for offset in TARGET_OFFSETS
     }
-    grouped_station = feature_df.groupby("profile_id")["at_charging_station"]
-    target_features.update(
-        {
-            f"station_y{offset}": grouped_station.shift(-offset).fillna(-1).astype(int)
-            for offset in TARGET_OFFSETS
-        }
-    )
     feature_df = pd.concat(
         [feature_df, pd.DataFrame(target_features, index=feature_df.index)],
         axis=1,
@@ -226,7 +207,7 @@ def create_train_features() -> None:
             )
             features = [
                 _make_profile_features(
-                    *profiles[profile_date],
+                    profiles[profile_date][0],
                     entity_id,
                     profile_date,
                     work_days[(entity_id, profile_date)],

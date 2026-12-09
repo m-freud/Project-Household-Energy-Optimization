@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 from pathlib import Path
 
@@ -89,15 +90,27 @@ def _fit_and_save(
     output_path: Path,
     *,
     model_name: str,
+    class_labels: list[int] | None = None,
 ) -> None:
     if features.empty:
         raise ValueError(f"No valid training rows for {model_name}")
     if features.isna().any().any() or targets.isna().any():
         raise ValueError(f"Missing values in training data for {model_name}")
-    model.fit(features, targets)
+    fit_targets = targets
+    if class_labels is not None:
+        label_to_index = {label: index for index, label in enumerate(class_labels)}
+        fit_targets = targets.astype(int).map(label_to_index)
+        if fit_targets.isna().any():
+            raise ValueError(
+                f"Training targets for {model_name} contain labels outside {class_labels}"
+            )
+        fit_targets = fit_targets.astype(int)
+    model.fit(features, fit_targets)
     tree_count = model.get_booster().num_boosted_rounds()
     if tree_count != 100:
         raise RuntimeError(f"{model_name} has {tree_count} trees, expected 100")
+    if class_labels is not None:
+        model.get_booster().set_attr(ev_status_classes=json.dumps(class_labels))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     model.save_model(output_path)
     print(
@@ -110,12 +123,13 @@ def _make_status_model(
     labels: list[int],
     params: dict[str, int | float],
 ) -> XGBClassifier:
-    if len(labels) < 2 or labels != list(range(len(labels))):
+    unique_labels = sorted({int(label) for label in labels})
+    if len(unique_labels) < 2 or not set(unique_labels).issubset({0, 1, 2, 3}):
         raise ValueError(
-            "EV status labels must contain at least two contiguous classes "
-            f"starting at zero; found {labels}"
+            "EV status labels must contain at least two valid states in 0..3; "
+            f"found {labels}"
         )
-    if len(labels) == 2:
+    if len(unique_labels) == 2:
         return XGBClassifier(
             **lateral_trainer.BASE_PARAMS,
             objective="binary:logistic",
@@ -125,7 +139,7 @@ def _make_status_model(
     return XGBClassifier(
         **lateral_trainer.BASE_PARAMS,
         objective="multi:softprob",
-        num_class=len(labels),
+        num_class=len(unique_labels),
         eval_metric="mlogloss",
         **params,
     )
@@ -190,6 +204,11 @@ def _train_ev_entity(
     status_rows = frame["y1"].ne(-1)
     status_training = frame.loc[status_rows]
     status_labels = sorted(status_training["y1"].astype(int).unique().tolist())
+    if any(runtime_work_days.values()) and 3 not in status_labels:
+        raise ValueError(
+            f"EV {entity_id} has runtime work-days but no charging-station "
+            "state-3 training rows"
+        )
     status_params = lateral_trainer._read_best_params("ev", None)
     status_model = _make_status_model(status_labels, status_params)
     _fit_and_save(
@@ -198,49 +217,9 @@ def _train_ev_entity(
         status_training["y1"],
         model_dir / "status.json",
         model_name=f"EV {entity_id} status y1 (classes={status_labels})",
+        class_labels=status_labels,
     )
-    model_count = 1
-
-    station_feature_columns = pv_ev_hypam_sweep._get_feature_columns(
-        frame,
-        "ev_station",
-    )
-    station_rows = frame["station_y1"].ne(-1) & frame["work_day"].eq(1)
-    station_training = frame.loc[station_rows]
-    station_labels = sorted(
-        station_training["station_y1"].astype(int).unique().tolist()
-    )
-    if not station_labels:
-        if any(runtime_work_days.values()):
-            raise ValueError(
-                f"EV {entity_id} has runtime work-days but no station training rows"
-            )
-        print(
-            f"EV {entity_id}: no training or runtime work-days; "
-            "no charging-station model is needed"
-        )
-        return model_count
-    if station_labels != [0, 1]:
-        raise ValueError(
-            f"EV {entity_id} charging-station training requires classes 0 and 1; "
-            f"found {station_labels}"
-        )
-
-    station_params = lateral_trainer._read_best_params("ev_station", None)
-    station_model = XGBClassifier(
-        **lateral_trainer.BASE_PARAMS,
-        objective="binary:logistic",
-        eval_metric="logloss",
-        **station_params,
-    )
-    _fit_and_save(
-        station_model,
-        station_training[station_feature_columns],
-        station_training["station_y1"],
-        model_dir / "charging_station.json",
-        model_name=f"EV {entity_id} charging-station y1",
-    )
-    return model_count + 1
+    return 1
 
 
 def train_longitudinal_models(targets: tuple[str, ...] = ("load", "ev")) -> None:

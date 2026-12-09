@@ -133,8 +133,13 @@ def predict_ev_status(
         model = model_ev1 if ev_key == "ev1" else model_ev2
         ev_home, ev_station = _predict_single_ev_status(model, household, ev_key, horizon)
         return {
+            f"{ev_key}_status": _canonical_status_profile(
+                ev_home,
+                ev_station,
+                model is None,
+            ),
             f"{ev_key}_at_home": ev_home,
-                f"{ev_key}_at_charging_station": ev_station
+            f"{ev_key}_at_charging_station": ev_station,
         }
     elif ev_key is not None:
         raise ValueError("wrong ev_key, expected ev1 or ev2")
@@ -143,8 +148,31 @@ def predict_ev_status(
     ev2_at_home, ev2_at_charging_station = _predict_single_ev_status(model_ev2, household, "ev2", horizon)
 
     return {
+        "ev1_status": _canonical_status_profile(
+            ev1_at_home,
+            ev1_at_charging_station,
+            model_ev1 is None,
+        ),
         "ev1_at_home": ev1_at_home,
         "ev1_at_charging_station": ev1_at_charging_station,
+        "ev2_status": _canonical_status_profile(
+            ev2_at_home,
+            ev2_at_charging_station,
+            model_ev2 is None,
+        ),
         "ev2_at_home": ev2_at_home,
         "ev2_at_charging_station": ev2_at_charging_station,
     }
+
+
+def _canonical_status_profile(
+    at_home: list[int],
+    at_station: list[int],
+    has_no_model: bool,
+) -> list[int]:
+    if has_no_model:
+        return [0] * len(at_home)
+    return [
+        0 if home else 3 if station else 1
+        for home, station in zip(at_home, at_station)
+    ]

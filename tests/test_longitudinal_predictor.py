@@ -8,7 +8,6 @@ from xgboost import XGBRegressor
 from src.simulation.controllers.mpc.predictors.ml.longitudinal.longitudinal_ml_predictor import (
     LOAD_ANCHOR_HORIZONS,
     LongitudinalMLPredictor,
-    validate_longitudinal_station_model_coverage,
 )
 from src.simulation.devices.ev import EV
 from src.simulation.household import Household
@@ -142,43 +141,32 @@ def test_missing_entity_model_fails_with_its_path(tmp_path):
         predictor._load_ev_models("missing-vehicle")
 
 
-def test_ev_models_are_selected_by_vehicle_id_and_station_is_only_used_when_needed(
-    tmp_path,
-):
+def test_ev_models_are_selected_by_vehicle_id_and_predict_four_states(tmp_path):
     predictor = _predictor(tmp_path)
-    predictor._ev_status_models_by_vehicle["vehicle-a"] = SequenceModel([2, 1])
-    predictor._ev_station_models_by_vehicle["vehicle-a"] = SequenceModel([1])
-    predictor._ev_status_models_by_vehicle["vehicle-b"] = SequenceModel([0, 0])
-    predictor._ev_station_models_by_vehicle["vehicle-b"] = None
+    predictor._ev_status_models_by_vehicle["vehicle-a"] = SequenceModel([3, 1])
+    predictor._ev_status_models_by_vehicle["vehicle-b"] = SequenceModel([2, 0])
 
     predictions = predictor.predict_ev_status(_household(), horizon=3)
 
+    assert predictions["ev1_status"] == [0, 3, 1]
     assert predictions["ev1_at_home"] == [1, 0, 0]
     assert predictions["ev1_at_charging_station"] == [0, 1, 0]
-    assert predictions["ev2_at_home"] == [1, 1, 1]
+    assert predictions["ev2_status"] == [0, 2, 0]
+    assert predictions["ev2_at_home"] == [1, 0, 1]
     assert predictions["ev2_at_charging_station"] == [0, 0, 0]
 
 
 def test_longitudinal_predictor_accepts_canonical_station_state(tmp_path):
     predictor = _predictor(tmp_path)
     predictor._ev_status_models_by_vehicle["vehicle-a"] = SequenceModel([])
-    predictor._ev_station_models_by_vehicle["vehicle-a"] = None
     household = _household()
     household.ev1.status = 3
 
     predictions = predictor.predict_ev_status(household, horizon=1, ev_key="ev1")
 
+    assert predictions["ev1_status"] == [3]
     assert predictions["ev1_at_home"] == [0]
     assert predictions["ev1_at_charging_station"] == [1]
-
-
-def test_missing_station_model_fails_if_runtime_workday_requires_it(tmp_path):
-    predictor = _predictor(tmp_path)
-    predictor._ev_status_models_by_vehicle["vehicle-a"] = SequenceModel([2])
-    predictor._ev_station_models_by_vehicle["vehicle-a"] = None
-
-    with pytest.raises(RuntimeError, match="no charging-station model"):
-        predictor.predict_ev_status(_household(), horizon=2, ev_key="ev1")
 
 
 def test_runtime_profile_assignments_reach_household_model_ids():
@@ -214,32 +202,3 @@ def test_runtime_profile_assignments_reach_household_model_ids():
     assert household.ev2_profile_date == "2006-02-03"
     assert household.ev2_work_day is False
     connection.close()
-
-
-def test_missing_station_model_is_only_allowed_without_runtime_workdays(tmp_path):
-    database = tmp_path / "source_runtime.db"
-    model_root = tmp_path / "models"
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            """
-            CREATE TABLE psrc_runtime_profiles (
-                ev_num INTEGER,
-                household_id INTEGER,
-                veh_id TEXT,
-                date TEXT,
-                work_day INTEGER
-            )
-            """
-        )
-        connection.execute(
-            "INSERT INTO psrc_runtime_profiles VALUES (1, 1, 'vehicle-a', '2020-01-01', 0)"
-        )
-
-    validate_longitudinal_station_model_coverage(model_root, database)
-
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "UPDATE psrc_runtime_profiles SET work_day = 1 WHERE veh_id = 'vehicle-a'"
-        )
-    with pytest.raises(FileNotFoundError, match="runtime workdays"):
-        validate_longitudinal_station_model_coverage(model_root, database)

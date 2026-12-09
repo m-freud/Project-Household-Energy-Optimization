@@ -66,12 +66,13 @@ def test_channel_neutral_ev_features_preserve_vehicle_and_calendar():
     features = ev_features._make_profile_features(
         profile,
         "7",
-        {"veh_id": "source-vehicle", "date": "2023-01-02"},
+        {"veh_id": "source-vehicle", "date": "2023-01-02", "work_day": 1},
     )
 
     assert set(features["profile_id"]) == {"source-vehicle-2023-01-02"}
     assert set(features["veh_id"]) == {"source-vehicle"}
     assert set(features["household_id"]) == {"source-vehicle"}
+    assert features["work_day"].eq(1).all()
     assert features["weekday_0"].eq(1).all()
     assert features["month_1"].eq(1).all()
     assert "ev_key" not in features

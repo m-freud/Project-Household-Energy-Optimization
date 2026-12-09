@@ -1,4 +1,5 @@
 import pandas as pd
+from collections.abc import Iterable
 
 from src.simulation.controllers.mpc.predictors.ml.single_step.helpers.pooled_ev_status import (
     predict_pooled_ev_status,
@@ -9,17 +10,12 @@ from src.simulation.household import Household
 
 
 class SequenceModel:
-    def __init__(self, predictions):
+    def __init__(self, predictions: Iterable[int]):
         self.predictions = iter(predictions)
 
-    def predict(self, features):
+    def predict(self, features: pd.DataFrame) -> list[int]:
         assert isinstance(features, pd.DataFrame)
         return [next(self.predictions)]
-
-
-class UnexpectedCallModel:
-    def predict(self, _features):
-        raise AssertionError("station model must not run on a non-work day")
 
 
 def _household(work_day):
@@ -40,25 +36,23 @@ def _household(work_day):
     return household
 
 
-def test_pooled_status_and_station_models_are_separate():
+def test_pooled_status_model_predicts_all_four_states():
     predictions = predict_pooled_ev_status(
-        status_model=SequenceModel([2, 1]),
-        station_model=SequenceModel([1]),
+        status_model=SequenceModel([3, 1]),
         household=_household(True),
         horizon=3,
     )
 
-    assert predictions["ev1_status"] == [0, 2, 1]
+    assert predictions["ev1_status"] == [0, 3, 1]
     assert predictions["ev1_at_home"] == [1, 0, 0]
     assert predictions["ev1_at_charging_station"] == [0, 1, 0]
     loads = predict_ev_load(_household(True), 3, predictions)
     assert loads["ev1_load"] == [0.0, 0.0, 2.0]
 
 
-def test_non_work_days_never_call_the_station_model():
+def test_non_work_day_uses_the_same_four_state_classifier():
     predictions = predict_pooled_ev_status(
         status_model=SequenceModel([2]),
-        station_model=UnexpectedCallModel(),
         household=_household(False),
         horizon=2,
         ev_key="ev1",
@@ -68,19 +62,18 @@ def test_non_work_days_never_call_the_station_model():
     assert predictions["ev1_at_charging_station"] == [0, 0]
 
 
-def test_pooled_predictor_maps_current_station_state_for_legacy_classifier():
+def test_pooled_predictor_keeps_canonical_station_state():
     household = _household(True)
     household.ev1.status = 3
 
     predictions = predict_pooled_ev_status(
         status_model=SequenceModel([]),
-        station_model=None,
         household=household,
         horizon=1,
         ev_key="ev1",
     )
 
-    assert predictions["ev1_status"] == [2]
+    assert predictions["ev1_status"] == [3]
     assert predictions["ev1_at_charging_station"] == [1]
 
 
