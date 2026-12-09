@@ -148,7 +148,7 @@ def _build_ev_status_features(
 
     timestep = ev_status_data["timestep"]
     status = ev_status_data["status"]
-    if int(status) not in (0, 1, 2):
+    if int(status) not in (0, 1, 2, 3):
         raise ValueError(f"Unexpected EV state: {status}")
     status_history = list(ev_status_data.get("status_history", []))
     status_seq = status_history + [status]

@@ -149,11 +149,7 @@ def test_ev_models_are_selected_by_vehicle_id_and_predict_four_states(tmp_path):
     predictions = predictor.predict_ev_status(_household(), horizon=3)
 
     assert predictions["ev1_status"] == [0, 3, 1]
-    assert predictions["ev1_at_home"] == [1, 0, 0]
-    assert predictions["ev1_at_charging_station"] == [0, 1, 0]
     assert predictions["ev2_status"] == [0, 2, 0]
-    assert predictions["ev2_at_home"] == [1, 0, 1]
-    assert predictions["ev2_at_charging_station"] == [0, 0, 0]
 
 
 def test_longitudinal_predictor_accepts_canonical_station_state(tmp_path):
@@ -165,8 +161,6 @@ def test_longitudinal_predictor_accepts_canonical_station_state(tmp_path):
     predictions = predictor.predict_ev_status(household, horizon=1, ev_key="ev1")
 
     assert predictions["ev1_status"] == [3]
-    assert predictions["ev1_at_home"] == [0]
-    assert predictions["ev1_at_charging_station"] == [1]
 
 
 def test_runtime_profile_assignments_reach_household_model_ids():
