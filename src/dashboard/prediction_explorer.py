@@ -6,7 +6,7 @@ import math
 import pickle
 import re
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TypeVar
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -20,12 +20,11 @@ from src.simulation.controllers.mpc.predictors.ml.single_step.single_step_ml_pre
 from src.simulation.controllers.mpc.mpc_controller import MPCController
 from src.simulation.controllers.mpc.predictors.oracle.oracle_predictor import OraclePredictor
 from src.simulation._sim_utils.controller_factories import (
+    build_longitudinal_predictor,
     build_multi_model_predictor,
-    build_multi_model_high_res_predictor,
     build_single_step_predictor,
 )
 from src.simulation.run_context import RunContext
-from src.simulation.scenarios.scenario import scenarios as scenario_catalog
 from src.simulation.scenarios.scenario import default_scenario
 from src.simulation.simulation import Simulation
 from src.sqlite_connection import (
@@ -41,14 +40,15 @@ TLoadedModel = TypeVar("TLoadedModel")
 PREDICTOR_OPTIONS = {
     "oracle": "oracle",
     "history_avg": "history_avg",
-    "xgb": "xgb (base load + pv gen + ev status)",
-    "rf": "random forest (base load + pv gen + ev status)",
-    "ridge": "ridge (base load + pv gen + ev status)",
+    # "xgb": "xgb (base load + pv gen + ev status)",
+    # "rf": "random forest (base load + pv gen + ev status)",
+    # "ridge": "ridge (base load + pv gen + ev status)",
     "single_step": "single_step (recursive ML)",
     "multi_model": "multi_model (linear interpolation)",
     "multi_model_recursive": "multi_model (recursive interpolation)",
     "multi_model_anchored_recursive": "multi_model (anchored recursive interpolation)",
-    "multi_model_high_res": "multi_model_high_res (1-95 horizons)",
+    "long_single_step": "long_single_step (longitudinal ML)",
+    "long_multi_model": "long_multi_model (longitudinal ML)",
 }
 
 PROFILE_OPTIONS = [
@@ -56,6 +56,8 @@ PROFILE_OPTIONS = [
     "pv_gen",
     "ev1_load",
     "ev2_load",
+    "ev1_status",
+    "ev2_status",
     "ev1_at_home",
     "ev1_at_charging_station",
     "ev2_at_home",
@@ -128,12 +130,6 @@ def _load_predictor(family: str) -> SingleStepMLPredictor:
 
 @st.cache_resource(show_spinner=False)
 def _load_trained_mpc_predictor(predictor_name: str) -> BasePredictor:
-    model_directories_by_target = {
-        "base_load": RuntimeConfig.ROOT_DIR / "models" / "load",
-        "pv_gen": RuntimeConfig.ROOT_DIR / "models" / "pv",
-        "ev1_status": RuntimeConfig.ROOT_DIR / "models" / "ev1",
-        "ev2_status": RuntimeConfig.ROOT_DIR / "models" / "ev2",
-    }
     builders = {
         "single_step": build_single_step_predictor,
         "multi_model": build_multi_model_predictor,
@@ -145,22 +141,23 @@ def _load_trained_mpc_predictor(predictor_name: str) -> BasePredictor:
             build_multi_model_predictor,
             interpolation="anchored_recursive",
         ),
-        "multi_model_high_res": build_multi_model_high_res_predictor,
+        "long_single_step": partial(build_longitudinal_predictor, prediction_mode="single_step"),
+        "long_multi_model": partial(build_longitudinal_predictor, prediction_mode="multi_model"),
     }
     try:
         build_predictor = builders[predictor_name]
     except KeyError as exc:
         raise ValueError(f"Unknown trained MPC predictor: {predictor_name}") from exc
-    return build_predictor(model_directories_by_target)
+    return build_predictor()
 
 
 def _build_predictor(
     predictor_name: str,
-    ma3_interval_width: float,
+    conf_interval_width: float,
 ):
     if predictor_name == "history_avg":
         return HistoryAveragePredictor(
-            conf_interval_frct=ma3_interval_width,
+            conf_interval_frct=conf_interval_width,
         )
     if predictor_name in {"xgb", "rf", "ridge"}:
         return _load_predictor(predictor_name)
@@ -169,7 +166,8 @@ def _build_predictor(
         "multi_model",
         "multi_model_recursive",
         "multi_model_anchored_recursive",
-        "multi_model_high_res",
+        "long_single_step",
+        "long_multi_model",
     }:
         return _load_trained_mpc_predictor(predictor_name)
     if predictor_name == "oracle":
@@ -183,13 +181,13 @@ def _compute_snapshot(
     predictor_name: str,
     timestep: int,
     horizon: int,
-    ma3_interval_width: float,
+    conf_interval_width: float,
 ) -> tuple[dict[str, list[float]], dict[str, list[float]], int]:
     scenario = default_scenario
 
     predictor = _build_predictor(
         predictor_name=predictor_name,
-        ma3_interval_width=ma3_interval_width,
+        conf_interval_width=conf_interval_width,
     )
 
     connection = create_source_connection()
@@ -235,77 +233,27 @@ def _load_source_avg_curve(table_name: str) -> list[float]:
         return []
     return [float(value) for value in df["value"].tolist()]
 
-def _slugify_name(value: str) -> str:
-    compact = re.sub(r"\s+", "_", value.strip().lower())
-    compact = re.sub(r"[^a-z0-9_\-]", "", compact)
-    return compact.strip("_-")
+def _status_key_for_profile(profile_name: str) -> str | None:
+    if profile_name.startswith("ev") and profile_name.endswith("_at_home"):
+        return profile_name.split("_at_home")[0] + "_status"
+    if profile_name.startswith("ev") and profile_name.endswith("_at_charging_station"):
+        return profile_name.split("_at_charging_station")[0] + "_status"
+    return None
 
 
-def _format_float_token(value: float, digits: int = 2) -> str:
-    return f"{float(value):.{digits}f}".replace(".", "p")
-
-
-def _build_default_policy_name(
-    predictor_name: str,
-    ma3_interval_width: float,
-) -> str:
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    if predictor_name == "history_avg":
-        return f"mpc_history_avg_ci{_format_float_token(ma3_interval_width)}_{timestamp}"
-    if predictor_name == "xgb":
-        return f"mpc_xgb_{timestamp}"
-    if predictor_name == "rf":
-        return f"mpc_rf_{timestamp}"
-    if predictor_name == "ridge":
-        return f"mpc_ridge_{timestamp}"
-    if predictor_name in {
-        "single_step",
-        "multi_model",
-        "multi_model_recursive",
-        "multi_model_anchored_recursive",
-        "multi_model_high_res",
-    }:
-        return f"mpc_{predictor_name}_{timestamp}"
-    return f"mpc_oracle_{timestamp}"
-
-
-def _build_mpc_controller_factory(
-    policy_name: str,
-    horizon: int,
-    predictor_name: str,
-    ma3_interval_width: float,
-):
-    return partial(
-        _build_mpc_controller,
-        policy_name=policy_name,
-        horizon=horizon,
-        predictor_name=predictor_name,
-        ma3_interval_width=ma3_interval_width,
-    )
-
-
-def _build_mpc_controller(
-    household,
-    scenario,
-    *,
-    policy_name: str,
-    horizon: int,
-    predictor_name: str,
-    ma3_interval_width: float,
-):
-    base_predictor = _build_predictor(
-        predictor_name=predictor_name,
-        ma3_interval_width=ma3_interval_width,
-    )
-
-    return MPCController(
-        name=policy_name,
-        household=household,
-        scenario=scenario,
-        horizon=int(horizon),
-        predictor=base_predictor,
-        duration_hours=float(RuntimeConfig.DURATION_TIMESTEP),
-    )
+def _derive_profile_from_status(values: list, profile_name: str) -> list[float]:
+    status_key = _status_key_for_profile(profile_name)
+    if status_key is None:
+        return [float(v) for v in values]
+    if profile_name.endswith("_at_home"):
+        return [1.0 if int(v) == 0 else 0.0 for v in values]
+    if profile_name.endswith("_at_charging_station"):
+        return [1.0 if int(v) == 3 else 0.0 for v in values]
+    if profile_name.endswith("_driving"):
+        return [1.0 if int(v) == 1 else 0.0 for v in values]
+    # compact = re.sub(r"\s+", "_", value.strip().lower())
+    # compact = re.sub(r"[^a-z0-9_\-]", "", compact)
+    # return compact.strip("_-")
 
 
 def render_prediction_explorer(
@@ -355,7 +303,7 @@ def render_prediction_explorer(
         return
 
     with st.expander("Predictor settings", expanded=False):
-        ma3_interval_width = float(
+        conf_interval_width = float(
             st.slider("confidence interval", min_value=0.0, max_value=1.0, value=0.0, step=0.01)
         )
         show_pv_unavailable_shadow = st.checkbox("Show PV unavailable shadow", value=True)
@@ -392,13 +340,18 @@ def render_prediction_explorer(
             predictor_name=str(predictor_name),
             timestep=timestep,
             horizon=horizon,
-            ma3_interval_width=ma3_interval_width,
+            conf_interval_width=conf_interval_width,
         )
 
     actual_ref = snapshots[selected_predictors[0]][0]
     min_effective_horizon = min(value[2] for value in snapshots.values())
 
-    valid_profiles = [profile for profile in selected_profiles if actual_ref.get(profile, [])]
+    def _profile_has_data(profile: str) -> bool:
+        if _status_key_for_profile(profile) is not None:
+            return bool(actual_ref.get(_status_key_for_profile(profile), []))
+        return bool(actual_ref.get(profile, []))
+
+    valid_profiles = [profile for profile in selected_profiles if _profile_has_data(profile)]
     if not valid_profiles:
         st.warning("None of the selected profiles had data for this household.")
         return
@@ -423,7 +376,11 @@ def render_prediction_explorer(
     }
 
     for axis, profile_name in zip(axes, valid_profiles):
-        actual_values = [float(value) for value in actual_ref.get(profile_name, [])]
+        if _status_key_for_profile(profile_name) is not None:
+            status_values = actual_ref.get(_status_key_for_profile(profile_name), [])
+            actual_values = _derive_profile_from_status(status_values, profile_name)
+        else:
+            actual_values = [float(value) for value in actual_ref.get(profile_name, [])]
         x = np.arange(1, len(actual_values) + 1)
         axis.plot(x, actual_values, color="black", linewidth=1.8, label="actual")
 
@@ -444,7 +401,11 @@ def render_prediction_explorer(
 
         for predictor_name in selected_predictors:
             predicted = snapshots[predictor_name][1]
-            predicted_values = [float(value) for value in predicted.get(profile_name, [])]
+            if _status_key_for_profile(profile_name) is not None:
+                status_values = predicted.get(_status_key_for_profile(profile_name), [])
+                predicted_values = _derive_profile_from_status(status_values, profile_name)
+            else:
+                predicted_values = [float(value) for value in predicted.get(profile_name, [])]
             full_day_pred = _full_day_prediction_series(predicted_values, timestep, min_effective_horizon)
 
             axis.plot(
@@ -473,6 +434,11 @@ def render_prediction_explorer(
         axis.legend(loc="upper right", ncols=2)
 
     axes[-1].set_xlabel("Timestep (1-96)")
+    for axis in axes:
+        axis.set_xticks(range(4, 97, 4))
+        axis.set_xticks(range(1, 97), minor=True)
+        axis.tick_params(axis="x", which="major", length=7)
+        axis.tick_params(axis="x", which="minor", length=2.5)
     fig.suptitle(
         f"Prediction Explorer | player {selected_household_id}",
         y=0.995,
@@ -488,8 +454,14 @@ def render_prediction_explorer(
     with info3:
         metric_profile = valid_profiles[0]
         metric_predictor = selected_predictors[0]
-        metric_predicted = [float(value) for value in snapshots[metric_predictor][1].get(metric_profile, [])]
-        metric_actual = [float(value) for value in actual_ref.get(metric_profile, [])]
+        raw_predicted = snapshots[metric_predictor][1].get(metric_profile, [])
+        raw_actual = actual_ref.get(metric_profile, [])
+        if _status_key_for_profile(metric_profile) is not None:
+            sk = _status_key_for_profile(metric_profile)
+            raw_predicted = snapshots[metric_predictor][1].get(sk, [])
+            raw_actual = actual_ref.get(sk, [])
+        metric_predicted = _derive_profile_from_status(raw_predicted, metric_profile)
+        metric_actual = _derive_profile_from_status(raw_actual, metric_profile)
         if metric_predicted:
             first_pred = metric_predicted[0]
             first_actual = metric_actual[timestep - 1] if 0 <= timestep - 1 < len(metric_actual) else math.nan
