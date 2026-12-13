@@ -457,8 +457,10 @@ class MPCController(BaseController):
         devices = []
         for device in ("ev1", "ev2"):
             slack = self._vars.get(f"{device}_slack")
-            if slack is not None and np.max(slack.value) > 1e-3:  # kWh, above solver noise
+            if slack is not None and np.max(slack.value) > 1e-3: # type: ignore
                 devices.append(device)
+                print(f"Warning: infeasible device, timestep {current_timestep}, household {household.household_id}, {device}. Trying max charge fallback")
+        
         controls.update(self._max_charge_fallback_controls(devices))
 
         return controls
