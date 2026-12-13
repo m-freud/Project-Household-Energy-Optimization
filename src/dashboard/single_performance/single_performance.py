@@ -231,8 +231,12 @@ def render_single_performance() -> None:
 
 	for ax in axes.flatten():
 		ax.grid(alpha=0.25)
+		ax.set_xticks(range(0, 25, 4))
+		ax.set_xticks(range(0, 25), minor=True)
+		ax.tick_params(axis="x", which="major", length=7)
+		ax.tick_params(axis="x", which="minor", length=2.5)
 
-	fig.tight_layout(rect=[0, 0, 1, 0.97])
+	fig.tight_layout(rect=(0, 0, 1, 0.97))
 	st.pyplot(fig, use_container_width=True)
 
 	st.divider()

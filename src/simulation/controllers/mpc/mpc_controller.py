@@ -12,19 +12,21 @@ from src.simulation.controllers.mpc.config.device_buffer_config import DeviceBuf
 
 def _ev_state_masks(
     status_profile: Sequence[int] | None,
+    horizon: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if status_profile is None:
         # No prediction available: fall back to all-home (status 0)
-        states = np.zeros(96, dtype=float)
+        states = np.zeros(horizon, dtype=float)
     else:
         states = np.asarray(status_profile, dtype=float)
     if not np.isin(states, (0, 1, 2, 3)).all():
         raise ValueError("EV status predictions must contain only states 0 through 3")
     home_mask = (states == 0).astype(float)
     station_mask = (states == 3).astype(float)
+    driving_mask = (states == 1).astype(float)
     if np.logical_and(home_mask, station_mask).any():
         raise ValueError("EV cannot be predicted at home and at a charging station")
-    return home_mask, station_mask, (states == 1).astype(float)
+    return home_mask, station_mask, driving_mask
 
 
 class MPCController(BaseController):
@@ -89,6 +91,7 @@ class MPCController(BaseController):
         if active_steps > 0:
             mask[:active_steps] = 1.0
         return mask
+
 
     def _ensure_compiled_problem(self, planning_horizon: int):
         if self._problem is not None and self._compiled_horizon == planning_horizon:
@@ -161,6 +164,9 @@ class MPCController(BaseController):
             ev1_soc = cp.Variable(h + 1, bounds=[0.0, self.household.ev1.capacity])
             variables["ev1_charge"] = ev1_charge
 
+            ev1_slack = cp.Variable(h, nonneg=True)  # infeasibility detector
+            variables["ev1_slack"] = ev1_slack
+
             constraints.extend([
                 ev1_soc[0] == params["ev1_soc0"],
                 ev1_charge <= params["ev1_effective_max_charge"],  # DPP: param only, availability folded in
@@ -168,13 +174,15 @@ class MPCController(BaseController):
                 == ev1_soc[:-1]
                 + ev1_charge * duration_hours * self.household.ev1.efficiency
                 - params["ev1_drive_load"] * duration_hours / self.household.ev1.efficiency,
-                ev1_soc[1:] >= params["ev1_target_lb"][1:], # ensure targets are met with target peak function [0 0 0 target 0 0 ...]
+                ev1_soc[1:] + ev1_slack >= params["ev1_target_lb"][1:], # ensure targets are met with target peak function [0 0 0 target 0 0 ...]; add slack
             ])
 
             net_load_expr = net_load_expr + cp.multiply(params["ev1_home_mask"], ev1_charge)
             objective = objective + cp.sum(
                 duration_hours * cp.multiply(params["ev1_station_price"], ev1_charge)
             )
+
+            objective += 1000 * cp.sum(ev1_slack)
         else:
             variables["ev1_charge"] = None
 
@@ -190,6 +198,9 @@ class MPCController(BaseController):
             ev2_soc = cp.Variable(h + 1, bounds=[0.0, self.household.ev2.capacity])
             variables["ev2_charge"] = ev2_charge
 
+            ev2_slack = cp.Variable(h, nonneg=True)
+            variables["ev2_slack"] = ev2_slack
+
             constraints.extend([
                 ev2_soc[0] == params["ev2_soc0"],
                 ev2_charge <= params["ev2_effective_max_charge"],  # DPP: param only, availability folded in
@@ -197,13 +208,15 @@ class MPCController(BaseController):
                 == ev2_soc[:-1]
                 + ev2_charge * duration_hours * self.household.ev2.efficiency
                 - params["ev2_drive_load"] * duration_hours / self.household.ev2.efficiency,
-                ev2_soc[1:] >= params["ev2_target_lb"][1:], # ensure targets are met with target peak function [0 0 0 target 0 0 ...]
+                ev2_soc[1:] + ev2_slack >= params["ev2_target_lb"][1:], # ensure targets are met with target peak function [0 0 0 target 0 0 ...]
             ])
 
             net_load_expr = net_load_expr + cp.multiply(params["ev2_home_mask"], ev2_charge)
             objective = objective + cp.sum(
                 duration_hours * cp.multiply(params["ev2_station_price"], ev2_charge)
             )
+
+            objective += 1000 * cp.sum(ev2_slack)
         else:
             variables["ev2_charge"] = None
 
@@ -254,56 +267,11 @@ class MPCController(BaseController):
             return 0.0
         return float(np.asarray(value).item())
 
-    def _max_charge_fallback_controls(self) -> dict[str, float]:
-        """Target-aware fallback when MPC solve is infeasible or fails.
-
-        Only devices with remaining target deficit receive max feasible charging
-        for the current step. This avoids blindly max-charging everything.
-        """
-
-        def _first_param_value(name: str, default: float = 0.0) -> float:
-            param = self._params.get(name)
-            if param is None or param.value is None:
-                return float(default)
-            arr = np.asarray(param.value).reshape(-1)
-            if arr.size == 0:
-                return float(default)
-            return float(arr[0])
-
-        def _needs_charge(target_param_name: str, soc0_param_name: str, tol_kwh: float = 1e-6) -> bool:
-            target_param = self._params.get(target_param_name)
-            soc0_param = self._params.get(soc0_param_name)
-            if target_param is None or soc0_param is None:
-                return False
-            if target_param.value is None or soc0_param.value is None:
-                return False
-
-            target_arr = np.asarray(target_param.value).reshape(-1)
-            if target_arr.size <= 1:
-                return False
-
-            # Index 0 represents SOC at current step. Charging action now affects
-            # indices >= 1, so only consider future lower bounds.
-            required_soc_kwh = float(np.max(target_arr[1:]))
-            current_soc_kwh = float(np.asarray(soc0_param.value).item())
-            return required_soc_kwh > current_soc_kwh + float(tol_kwh)
-
-        bess_power = 0.0
-        if _needs_charge("bess_target_lb", "bess_soc0"):
-            bess_power = max(0.0, _first_param_value("bess_charge_limit", default=self.bess_control_bounds[1]))
-
-        ev1_power = 0.0
-        if _needs_charge("ev1_target_lb", "ev1_soc0"):
-            ev1_power = max(0.0, _first_param_value("ev1_effective_max_charge", default=self.ev1_control_bounds[1]))
-
-        ev2_power = 0.0
-        if _needs_charge("ev2_target_lb", "ev2_soc0"):
-            ev2_power = max(0.0, _first_param_value("ev2_effective_max_charge", default=self.ev2_control_bounds[1]))
-
+    def _max_charge_fallback_controls(self, devices: list[str]) -> dict[str, float]:
+        """Max feasible charging for the current step, only for the given EVs."""
         return {
-            "bess_power": bess_power,
-            "ev1_power": ev1_power,
-            "ev2_power": ev2_power,
+            f"{device}_power": float(self._params[f"{device}_effective_max_charge"].value[0])
+            for device in devices
         }
 
     def set_controls(self, household: Household):
@@ -323,7 +291,7 @@ class MPCController(BaseController):
         # constant horizon (-> constant problem shape) means we dont have to recompile the problem every timestep 
         planning_horizon = self.horizon
 
-        # compile problem or reuse uf possible
+        # compile problem or reuse if possible
         self._ensure_compiled_problem(planning_horizon)
 
         # Forecasts beyond the end of the simulated day cannot affect controls.
@@ -396,6 +364,7 @@ class MPCController(BaseController):
                 )
             ev1_home_mask, ev1_station_mask, ev1_driving = _ev_state_masks(
                 ev1_status_profile,
+                planning_horizon,
             )
             ev1_availability = np.maximum(ev1_home_mask, ev1_station_mask)
             ev1_drive_load = (
@@ -432,6 +401,7 @@ class MPCController(BaseController):
                 )
             ev2_home_mask, ev2_station_mask, ev2_driving = _ev_state_masks(
                 ev2_status_profile,
+                planning_horizon,
             )
             ev2_availability = np.maximum(ev2_home_mask, ev2_station_mask)
             ev2_drive_load = (
@@ -465,15 +435,30 @@ class MPCController(BaseController):
             problem.solve(solver=cp.SCS, warm_start=True, verbose=False)
 
         if problem.status not in {"optimal", "optimal_inaccurate"}:
-            # if target is not reachable, apply max charge to at least come as close as possible
-            return self._max_charge_fallback_controls()
+            # solver failure: no slack values available, so max-charge every EV with an open target
+            devices = [
+                device for device in ("ev1", "ev2")
+                if f"{device}_target_lb" in self._params
+                and np.max(self._params[f"{device}_target_lb"].value[1:]) > self._params[f"{device}_soc0"].value
+            ]
+            print(f"Warning: MPC problem not solved (status={problem.status}), max-charging {devices}. "
+                  f"timestep {current_timestep}, household {household.household_id}")
+            controls = {"bess_power": 0.0, "ev1_power": 0.0, "ev2_power": 0.0}
+            controls.update(self._max_charge_fallback_controls(devices))
+            return controls
 
-        bess_power = self._vars.get("bess_power")
-        ev1_charge = self._vars.get("ev1_charge")
-        ev2_charge = self._vars.get("ev2_charge")
-
-        return {
-            "bess_power": self._first_value(bess_power),
-            "ev1_power": self._first_value(ev1_charge),
-            "ev2_power": self._first_value(ev2_charge),
+        controls = {
+            "bess_power": self._first_value(self._vars.get("bess_power")),
+            "ev1_power": self._first_value(self._vars.get("ev1_charge")),
+            "ev2_power": self._first_value(self._vars.get("ev2_charge")),
         }
+
+        # slack > 0 means this EV cannot reach its target: override only this device
+        devices = []
+        for device in ("ev1", "ev2"):
+            slack = self._vars.get(f"{device}_slack")
+            if slack is not None and np.max(slack.value) > 1e-3:  # kWh, above solver noise
+                devices.append(device)
+        controls.update(self._max_charge_fallback_controls(devices))
+
+        return controls
