@@ -172,16 +172,33 @@ def load_avg_profile(
                 else (policy_name, scenario_name)
             )
             result = pd.read_sql_query(
-                f"""
-                SELECT period, AVG(value) AS value
-                FROM {table_name}
-                WHERE policy = ? AND scenario = ?{run_filter}
-                GROUP BY period
-                ORDER BY period
-                """,
-                conn,
-                params=params,
-            )
+                    f"""
+                    SELECT period, AVG(value) AS value
+                    FROM {table_name}
+                    WHERE policy = ? AND scenario = ?{run_filter}
+                    AND household_id IN (
+                        SELECT household_id
+                        FROM results
+                        WHERE scenario = ?{run_filter}
+                        GROUP BY household_id
+                        HAVING COUNT(*) = SUM(
+                            CASE WHEN
+                                COALESCE(target_met_all_bess, 1) = 1
+                                AND COALESCE(target_met_all_ev1, 1) = 1
+                                AND COALESCE(target_met_all_ev2, 1) = 1
+                            THEN 1 ELSE 0 END
+                        )
+                    )
+                    GROUP BY period
+                    ORDER BY period
+                    """,
+                    conn,
+                    params=(
+                        (policy_name, scenario_name, run_id, scenario_name, run_id)
+                        if run_id is not None
+                        else (policy_name, scenario_name, scenario_name)
+                    ),
+                )
         except (pd.errors.DatabaseError, sqlite3.OperationalError):
             return pd.DataFrame()
 
