@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
 from functools import partial
 import math
 import pickle
-import re
 from pathlib import Path
 from typing import TypeVar
 
@@ -17,7 +15,6 @@ from src.runtime_config import RuntimeConfig
 from src.simulation.controllers.mpc.predictors.history_avg.history_avg_predictor import HistoryAveragePredictor
 from src.simulation.controllers.mpc.predictors.base_predictor import BasePredictor
 from src.simulation.controllers.mpc.predictors.ml.single_step.single_step_ml_predictor import SingleStepMLPredictor
-from src.simulation.controllers.mpc.mpc_controller import MPCController
 from src.simulation.controllers.mpc.predictors.oracle.oracle_predictor import OraclePredictor
 from src.simulation._sim_utils.controller_factories import (
     build_longitudinal_predictor,
@@ -251,6 +248,7 @@ def _derive_profile_from_status(values: list, profile_name: str) -> list[float]:
         return [1.0 if int(v) == 3 else 0.0 for v in values]
     if profile_name.endswith("_driving"):
         return [1.0 if int(v) == 1 else 0.0 for v in values]
+    return [float(v) for v in values]
     # compact = re.sub(r"\s+", "_", value.strip().lower())
     # compact = re.sub(r"[^a-z0-9_\-]", "", compact)
     # return compact.strip("_-")
@@ -348,7 +346,7 @@ def render_prediction_explorer(
 
     def _profile_has_data(profile: str) -> bool:
         if _status_key_for_profile(profile) is not None:
-            return bool(actual_ref.get(_status_key_for_profile(profile), []))
+            return bool(actual_ref.get(_status_key_for_profile(profile), [])) # type: ignore
         return bool(actual_ref.get(profile, []))
 
     valid_profiles = [profile for profile in selected_profiles if _profile_has_data(profile)]
@@ -377,7 +375,7 @@ def render_prediction_explorer(
 
     for axis, profile_name in zip(axes, valid_profiles):
         if _status_key_for_profile(profile_name) is not None:
-            status_values = actual_ref.get(_status_key_for_profile(profile_name), [])
+            status_values = actual_ref.get(_status_key_for_profile(profile_name), []) # type: ignore
             actual_values = _derive_profile_from_status(status_values, profile_name)
         else:
             actual_values = [float(value) for value in actual_ref.get(profile_name, [])]
@@ -402,7 +400,7 @@ def render_prediction_explorer(
         for predictor_name in selected_predictors:
             predicted = snapshots[predictor_name][1]
             if _status_key_for_profile(profile_name) is not None:
-                status_values = predicted.get(_status_key_for_profile(profile_name), [])
+                status_values = predicted.get(_status_key_for_profile(profile_name), []) # type: ignore
                 predicted_values = _derive_profile_from_status(status_values, profile_name)
             else:
                 predicted_values = [float(value) for value in predicted.get(profile_name, [])]
@@ -458,8 +456,8 @@ def render_prediction_explorer(
         raw_actual = actual_ref.get(metric_profile, [])
         if _status_key_for_profile(metric_profile) is not None:
             sk = _status_key_for_profile(metric_profile)
-            raw_predicted = snapshots[metric_predictor][1].get(sk, [])
-            raw_actual = actual_ref.get(sk, [])
+            raw_predicted = snapshots[metric_predictor][1].get(sk, []) # type: ignore
+            raw_actual = actual_ref.get(sk, []) # type: ignore
         metric_predicted = _derive_profile_from_status(raw_predicted, metric_profile)
         metric_actual = _derive_profile_from_status(raw_actual, metric_profile)
         if metric_predicted:
